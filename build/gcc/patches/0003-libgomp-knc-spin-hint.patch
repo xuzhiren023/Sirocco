@@ -1,0 +1,15 @@
+--- a/libgomp/config/linux/x86/futex.h
++++ b/libgomp/config/linux/x86/futex.h
+@@ -148,5 +148,12 @@
+ static inline void
+ cpu_relax (void)
+ {
++#ifdef __k1om__
++  /* KNC has no x86 PAUSE encoding.  Keep the polling load/compiler barrier;
++     the surrounding upstream futex and atomic operations are unchanged.
++     This is a compatibility hint, not an Intel delay instruction.  */
++  __asm__ volatile ("nop" ::: "memory");
++#else
+   __builtin_ia32_pause ();
++#endif
+ }

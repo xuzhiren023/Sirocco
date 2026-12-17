@@ -1,0 +1,138 @@
+From: Sirocco
+Subject: [PATCH 0104] k5-rrtmg-sw-imci
+
+SPDX-License-Identifier: Apache-2.0
+
+K5: RRTMG shortwave g-point bundle (spcvmc_sw body + reftra_sw + vrtqdr_sw) through the sw kernel.
+
+---
+diff -u a/phys/module_ra_rrtmg_sw.F b/phys/module_ra_rrtmg_sw.F
+--- a/phys/module_ra_rrtmg_sw.F
++++ b/phys/module_ra_rrtmg_sw.F
+@@ -8403,6 +8403,14 @@
+       real(kind=rb) :: ztaug(nlayers,ngptsw), ztaur(nlayers,ngptsw)
+       real(kind=rb) :: zsflxzen(ngptsw)
+ 
++! Sirocco K5: 16-lane IMCI g-point bundle (spcvmc_sw g-point body + reftra_sw + vrtqdr_sw);
++! the scalar loop below remains the fallback whenever the gate or the kernel declines.
++      integer(kind=8) :: phi_sw_ptrs(29)
++      integer :: phi_sw_shape(6), phi_sw_ok, phi_sw_band(ngptsw), phi_sw_iw, phi_sw_ld(10), phi_sw_ud(10)
++      integer, external :: phi_sw_gblock
++      real :: phi_sw_params(7)
++      logical :: phi_sw_gate
++
+ ! Arrays from rrtmg_sw_vrtqdr routine
+ 
+       real(kind=rb) :: zcd(nlayers+1,ngptsw), zcu(nlayers+1,ngptsw)
+@@ -8451,8 +8459,102 @@
+                      selffac, selffrac, indself, forfac, forfrac, indfor, &
+                      zsflxzen, ztaug, ztaur)
+ 
++      phi_sw_ok = 0
++! Gate: the full 14-band call (iout = 0, bands 16..29) with McICA cloud properties (icpr >= 1), 1 <= klev <= 64, the
++! 112 g-points a multiple of 16, every array large enough and stride-1 in its first index, equal g/band strides within
++! each family (the kernel takes one stride per family).  Strides are taken from the actual addresses.
++      phi_sw_gate = iout .eq. 0 .and. ib1 .eq. 16 .and. ib2 .eq. 29 .and. icpr .ge. 1 .and. klev .ge. 1 .and. klev .le. 64 &
++                    .and. mod(ngptsw,16) .eq. 0 .and. nbndsw .eq. 14
++      if ( phi_sw_gate ) then
++         phi_sw_gate = size(pcldfmc,1) .ge. klev .and. size(ptaucmc,1) .ge. klev .and. size(pasycmc,1) .ge. klev .and. &
++                       size(pomgcmc,1) .ge. klev .and. size(ptaormc,1) .ge. klev .and. size(ptaua,1) .ge. klev .and. &
++                       size(pomga,1) .ge. klev .and. size(pasya,1) .ge. klev .and. size(pcldfmc,2) .ge. ngptsw .and. &
++                       size(ptaucmc,2) .ge. ngptsw .and. size(pasycmc,2) .ge. ngptsw .and. size(pomgcmc,2) .ge. ngptsw .and. &
++                       size(ptaormc,2) .ge. ngptsw .and. size(ptaua,2) .ge. nbndsw .and. size(pomga,2) .ge. nbndsw .and. &
++                       size(pasya,2) .ge. nbndsw .and. size(palbp) .ge. nbndsw .and. size(palbd) .ge. nbndsw .and. &
++                       size(pbbfu) .ge. klev+1 .and. size(pbbfd) .ge. klev+1 .and. size(pbbcu) .ge. klev+1 .and. &
++                       size(pbbcd) .ge. klev+1 .and. size(pbbfddir) .ge. klev+1 .and. size(pbbcddir) .ge. klev+1 .and. &
++                       size(puvcd) .ge. klev+1 .and. size(puvfd) .ge. klev+1 .and. size(puvcddir) .ge. klev+1 .and. &
++                       size(puvfddir) .ge. klev+1 .and. size(pnicd) .ge. klev+1 .and. size(pnifd) .ge. klev+1 .and. &
++                       size(pnicddir) .ge. klev+1 .and. size(pnifddir) .ge. klev+1
++      endif
++      if ( phi_sw_gate ) then
++         if ( klev .ge. 2 ) then
++            phi_sw_ud(1) = int(loc(pcldfmc(2,1)) - loc(pcldfmc(1,1)))
++            phi_sw_ud(2) = int(loc(ptaucmc(2,1)) - loc(ptaucmc(1,1)))
++            phi_sw_ud(3) = int(loc(pasycmc(2,1)) - loc(pasycmc(1,1)))
++            phi_sw_ud(4) = int(loc(pomgcmc(2,1)) - loc(pomgcmc(1,1)))
++            phi_sw_ud(5) = int(loc(ptaormc(2,1)) - loc(ptaormc(1,1)))
++            phi_sw_ud(6) = int(loc(ptaua(2,1)) - loc(ptaua(1,1)))
++            phi_sw_ud(7) = int(loc(pomga(2,1)) - loc(pomga(1,1)))
++            phi_sw_ud(8) = int(loc(pasya(2,1)) - loc(pasya(1,1)))
++            phi_sw_ud(9) = int(loc(pbbfu(2)) - loc(pbbfu(1)))
++            phi_sw_ud(10) = int(loc(pnifddir(2)) - loc(pnifddir(1)))
++            phi_sw_gate = all(phi_sw_ud .eq. 4)
++         endif
++      endif
++      if ( phi_sw_gate ) then
++         phi_sw_ld(1) = int((loc(pcldfmc(1,2)) - loc(pcldfmc(1,1))) / 4)
++         phi_sw_ld(2) = int((loc(ptaucmc(1,2)) - loc(ptaucmc(1,1))) / 4)
++         phi_sw_ld(3) = int((loc(pasycmc(1,2)) - loc(pasycmc(1,1))) / 4)
++         phi_sw_ld(4) = int((loc(pomgcmc(1,2)) - loc(pomgcmc(1,1))) / 4)
++         phi_sw_ld(5) = int((loc(ptaormc(1,2)) - loc(ptaormc(1,1))) / 4)
++         phi_sw_ld(6) = int((loc(ptaua(1,2)) - loc(ptaua(1,1))) / 4)
++         phi_sw_ld(7) = int((loc(pomga(1,2)) - loc(pomga(1,1))) / 4)
++         phi_sw_ld(8) = int((loc(pasya(1,2)) - loc(pasya(1,1))) / 4)
++         phi_sw_ld(9) = int((loc(ztaug(1,2)) - loc(ztaug(1,1))) / 4)
++         phi_sw_ld(10) = int((loc(ztaur(1,2)) - loc(ztaur(1,1))) / 4)
++         phi_sw_gate = all(phi_sw_ld(2:5) .eq. phi_sw_ld(1)) .and. all(phi_sw_ld(7:8) .eq. phi_sw_ld(6)) .and. &
++                       phi_sw_ld(10) .eq. phi_sw_ld(9) .and. phi_sw_ld(1) .ge. klev .and. phi_sw_ld(6) .ge. klev .and. &
++                       phi_sw_ld(9) .ge. klev
++      endif
++      if ( phi_sw_gate ) then
++         phi_sw_iw = 0
++         do jb = ib1, ib2
++            do jg = 1, ngc(jb-15)
++               phi_sw_iw = phi_sw_iw + 1
++               phi_sw_band(phi_sw_iw) = jb - 16
++               zincflx(phi_sw_iw) = adjflux(jb) * zsflxzen(phi_sw_iw) * prmu0
++            enddo
++         enddo
++         if ( phi_sw_iw .eq. ngptsw ) then
++            phi_sw_ptrs(1) = loc(ztaug(1,1))
++            phi_sw_ptrs(2) = loc(ztaur(1,1))
++            phi_sw_ptrs(3) = loc(pcldfmc(1,1))
++            phi_sw_ptrs(4) = loc(ptaucmc(1,1))
++            phi_sw_ptrs(5) = loc(pomgcmc(1,1))
++            phi_sw_ptrs(6) = loc(pasycmc(1,1))
++            phi_sw_ptrs(7) = loc(ptaormc(1,1))
++            phi_sw_ptrs(8) = loc(ptaua(1,1))
++            phi_sw_ptrs(9) = loc(pomga(1,1))
++            phi_sw_ptrs(10) = loc(pasya(1,1))
++            phi_sw_ptrs(11) = loc(palbp(1))
++            phi_sw_ptrs(12) = loc(palbd(1))
++            phi_sw_ptrs(13) = loc(zincflx(1))
++            phi_sw_ptrs(14) = loc(phi_sw_band(1))
++            phi_sw_ptrs(15) = loc(exp_tbl(0))
++            phi_sw_ptrs(16) = loc(pbbfu(1))
++            phi_sw_ptrs(17) = loc(pbbfd(1))
++            phi_sw_ptrs(18) = loc(pbbcu(1))
++            phi_sw_ptrs(19) = loc(pbbcd(1))
++            phi_sw_ptrs(20) = loc(pbbfddir(1))
++            phi_sw_ptrs(21) = loc(pbbcddir(1))
++            phi_sw_ptrs(22) = loc(puvcd(1))
++            phi_sw_ptrs(23) = loc(puvfd(1))
++            phi_sw_ptrs(24) = loc(puvcddir(1))
++            phi_sw_ptrs(25) = loc(puvfddir(1))
++            phi_sw_ptrs(26) = loc(pnicd(1))
++            phi_sw_ptrs(27) = loc(pnifd(1))
++            phi_sw_ptrs(28) = loc(pnicddir(1))
++            phi_sw_ptrs(29) = loc(pnifddir(1))
++            phi_sw_shape = (/ klev, 0, ngptsw/16, phi_sw_ld(9), phi_sw_ld(1), phi_sw_ld(6) /)
++            phi_sw_params = (/ prmu0, repclc, od_lo, tblint, bpade, 0.9999995_rb, 1.e-08_rb /)
++            phi_sw_ok = phi_sw_gblock(phi_sw_ptrs, phi_sw_shape, phi_sw_params)
++         endif
++      endif
+ ! Top of shortwave spectral band loop, jb = 16 -> 29; ibm = 1 -> 14
+-
++      if ( phi_sw_ok .eq. 0 ) then
++      iw = 0
+       do jb = ib1, ib2
+          ibm = jb-15
+          igt = ngc(ibm)
+@@ -8770,6 +8872,7 @@
+ 
+ ! End loop on jb, spectral band
+       enddo                    
++      endif
+ 
+       end subroutine spcvmc_sw
+ 

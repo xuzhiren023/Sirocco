@@ -1,0 +1,52 @@
+From: Sirocco
+Subject: [PATCH 0008] build-arch-k1om-sirocco-recipe
+
+SPDX-License-Identifier: Apache-2.0
+
+Sirocco compile recipe in the k1om hybrid entry: FCOPTIM and CFLAGS_LOCAL -O2
+-fno-tree-vectorize (FCNOOPT -O0 unchanged, no fast-math), the k1om OpenMP runtime location
+as KNC_OPENMP_LIBDIR / KNC_OPENMP_FINCLUDE (environment overrides), and the upstream MIC WSM5
+path (-DXEON_OPTIMIZED_WSM5 -DCHUNK=16) for module_mp_wsm5.o and module_microphysics_driver.o.
+
+---
+diff -u a/arch/configure.defaults b/arch/configure.defaults
+--- a/arch/configure.defaults
++++ b/arch/configure.defaults
+@@ -791,11 +791,11 @@
+ ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM
+ # to validate WRF correctness on aarch64 against x86_64; compile with x86 this alternate ARCH_LOCAL option; able to achieve identical output model on ubuntu 18.04 with gcc 10.2 (on graviton and intel processors)
+ # ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM -DAARCH64_X86_CORRECTNESS_FIX
+-CFLAGS_LOCAL    =       -w -O1 -fno-tree-vectorize -c  # -DRSL0_ONLY
+-LDFLAGS_LOCAL   =       -L$(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib64 -static-libgfortran -static-libgcc -Wl,--strip-debug
++CFLAGS_LOCAL    =       -w -O2 -fno-tree-vectorize -c  # -DRSL0_ONLY
++LDFLAGS_LOCAL   =       -L$(KNC_OPENMP_LIBDIR) -static-libgfortran -static-libgcc -Wl,--strip-debug
+ CPLUSPLUSLIB    =       
+ ESMF_LDFLAG     =       $(CPLUSPLUSLIB)
+-FCOPTIM         =       -O1 -fno-tree-vectorize
++FCOPTIM         =       -O2 -fno-tree-vectorize
+ FCREDUCEDOPT	=       $(FCOPTIM)
+ FCNOOPT		=       -O0
+ FCDEBUG         =       # -g $(FCNOOPT) # -ggdb -fbacktrace -fcheck=bounds,do,mem,pointer -ffpe-trap=invalid,zero,overflow
+@@ -805,7 +805,7 @@
+ FCCOMPAT        =       
+ BYTESWAPIO      =       -fconvert=big-endian -frecord-marker=4
+ FCBASEOPTS_NO_G =       -w $(FORMAT_FREE) $(BYTESWAPIO) $(FCCOMPAT)
+-FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG) -I$(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib/gcc/k1om-mpss-linux/5.1.1/finclude
++FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG) -I$(KNC_OPENMP_FINCLUDE)
+ MODULE_SRCH_FLAG =     
+ TRADFLAG        =      CONFIGURE_TRADFLAG
+ CPP             =      /lib/cpp CONFIGURE_CPPFLAGS
+@@ -815,6 +815,13 @@
+ RANLIB          =      k1om-mpss-linux-ranlib
+ RLFLAGS		=	
+ CC_TOOLS        =      gcc 
++# Sirocco: k1om OpenMP runtime (GCC 5.1.1 libgomp and its omp_lib modules).  Set these in the
++# environment to use another location; the defaults are a runtime tree next to the WRF tree.
++KNC_OPENMP_LIBDIR   ?= $(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib64
++KNC_OPENMP_FINCLUDE ?= $(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib/gcc/k1om-mpss-linux/5.1.1/finclude
++# Sirocco: upstream MIC WSM5 code path for exactly these two objects (private: not inherited
++# by their prerequisites).
++module_mp_wsm5.o module_microphysics_driver.o: private ARCH_LOCAL += -DXEON_OPTIMIZED_WSM5 -DCHUNK=16
+ 
+ 
+ ###########################################################

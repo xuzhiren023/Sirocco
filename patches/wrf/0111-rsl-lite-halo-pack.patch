@@ -1,0 +1,1006 @@
+From: Sirocco
+Subject: [PATCH 0111] rsl-lite-halo-pack
+
+SPDX-License-Identifier: Apache-2.0
+
+RSL_LITE halo: f_pack row kernels and cartesian cache (K15), one OpenMP pack region per halo
+exchange (c_code.c, compiled with -fopenmp), and the pack kernel (K7) calls.  The final link
+uses these three members at -O1 (knc/Makefile target rsl-o1), the recipe they were qualified with.
+
+---
+diff -u a/external/RSL_LITE/c_code.c b/external/RSL_LITE/c_code.c
+--- a/external/RSL_LITE/c_code.c
++++ b/external/RSL_LITE/c_code.c
+@@ -32,6 +32,156 @@
+ 
+ #define F_PACK
+ 
++/* Sirocco K15: fuse the two halves of one halo direction (Y up+down, X right+left) of RSL_LITE_PACK into ONE two-block Fortran call
++   (one OpenMP parallel region instead of two).  Only typesize 4 (default REAL halos) is fused; every other case runs the original code path.
++   PHI_HALO_FUSE=0 compiles the original behaviour. */
++#ifndef PHI_HALO_FUSE
++# define PHI_HALO_FUSE 1
++#endif
++#if PHI_HALO_FUSE
++# ifdef NOUNDERSCORE
++#  define F_PACK_INT_2 f_pack_int_2
++#  define F_UNPACK_INT_2 f_unpack_int_2
++# else
++#  ifdef F2CSTYLE
++#   define F_PACK_INT_2 f_pack_int_2__
++#   define F_UNPACK_INT_2 f_unpack_int_2__
++#  else
++#   define F_PACK_INT_2 f_pack_int_2_
++#   define F_UNPACK_INT_2 f_unpack_int_2_
++#  endif
++# endif
++void F_PACK_INT_2 (int *inbuf, int *outbuf1, int *outbuf2, int* memorder,
++                   int* js1, int* je1, int* ks1, int* ke1, int* is1, int* ie1,
++                   int* js2, int* je2, int* ks2, int* ke2, int* is2, int* ie2,
++                   int* jms, int* jme, int* kms, int* kme, int* ims, int* ime, int* curs1, int* curs2);
++void F_UNPACK_INT_2 (int *inbuf1, int *inbuf2, int *outbuf, int* memorder,
++                   int* js1, int* je1, int* ks1, int* ke1, int* is1, int* ie1,
++                   int* js2, int* je2, int* ks2, int* ke2, int* is2, int* ie2,
++                   int* jms, int* jme, int* kms, int* kme, int* ims, int* ime, int* curs1, int* curs2);
++#endif
++
++/* Sirocco halo B1: one OpenMP pack region per halo EXCHANGE instead of one per field.
++   RSL_LITE_PACK(pu=0) for 4-byte fields in memory order XZY (ikj) or XYZ (ijk) records a descriptor (source field, destination rank + byte offset in that rank's
++   send buffer, ranges, memory dims) instead of calling the Fortran pack kernel; the cursors advance by the same element count as the Fortran routine returns
++   (ie-is+1)*(je-js+1)*(ke-ks+1).  RSL_LITE_EXCH_Y / _X (before any MPI call) flush all descriptors in ONE region over a flat list of "rows": row r of a block is exactly
++   one iteration of the k15/k7 routine f_pack_int_ikj_row / f_pack_int_ijk_row (same source, destination, count, packed offset), called through the same Fortran entry.
++   Pure 32-bit word copies into disjoint destination slices, so any thread count and schedule gives the same bytes.  Cases that are not deferred (other memory orders,
++   typesize 8, empty or negative ranges, unpack) run the k15 code unchanged.  PHI_HALO_BATCH=0 compiles the k15 behaviour.  Compile with -fopenmp (without it the flush
++   runs serially and still gives the same bytes). */
++#ifndef PHI_HALO_BATCH
++# define PHI_HALO_BATCH 1
++#endif
++#if PHI_HALO_BATCH
++# ifdef NOUNDERSCORE
++#  define F_PACK_IKJ_ROW f_pack_int_ikj_row
++#  define F_PACK_IJK_ROW f_pack_int_ijk_row
++# else
++#  ifdef F2CSTYLE
++#   define F_PACK_IKJ_ROW f_pack_int_ikj_row__
++#   define F_PACK_IJK_ROW f_pack_int_ijk_row__
++#  else
++#   define F_PACK_IKJ_ROW f_pack_int_ikj_row_
++#   define F_PACK_IJK_ROW f_pack_int_ijk_row_
++#  endif
++# endif
++void F_PACK_IKJ_ROW (int *inbuf, int *outbuf, int *j, int *ks, int *ke, int *is, int *ie, int *p0,
++                     int *jms, int *jme, int *kms, int *kme, int *ims, int *ime);
++void F_PACK_IJK_ROW (int *inbuf, int *outbuf, int *k, int *js, int *je, int *is, int *ie, int *p0,
++                     int *jms, int *jme, int *kms, int *kme, int *ims, int *ime);
++
++#define PHI_PK_MAXDESC 2048
++typedef struct {
++  int *inbuf ;
++  int proc[2], off[2] ;                 /* destination rank (send buffer owner) and byte offset of block 1 and 2; proc < 0: block absent */
++  int memorder ;
++  int js[2], je[2], ks[2], ke[2], is[2], ie[2] ;
++  int jms, jme, kms, kme, ims, ime ;
++  int nit[2] ;                          /* outer iterations of block 1 and 2 */
++  long first ;                          /* first flat row index of this descriptor */
++  char *ob[2] ;                         /* resolved at flush */
++} phi_pk_desc_t ;
++static phi_pk_desc_t phi_pk_q[PHI_PK_MAXDESC] ;
++static int phi_pk_n = 0 ;
++static long phi_pk_total = 0 ;
++
++static void phi_pk_flush ( void )
++{
++  int n = phi_pk_n, d ;
++  long total = phi_pk_total, q ;
++  if ( n == 0 ) return ;
++  for ( d = 0 ; d < n ; d++ ) {
++    phi_pk_desc_t *x = &phi_pk_q[d] ;
++    x->ob[0] = ( x->proc[0] >= 0 ) ? buffer_for_proc ( x->proc[0], 0, RSL_SENDBUF ) + x->off[0] : (char *)0 ;
++    x->ob[1] = ( x->proc[1] >= 0 ) ? buffer_for_proc ( x->proc[1], 0, RSL_SENDBUF ) + x->off[1] : (char *)0 ;
++  }
++  phi_pk_n = 0 ; phi_pk_total = 0 ;
++#pragma omp parallel for schedule(static) if(total > 1)
++  for ( q = 0 ; q < total ; q++ ) {
++    int lo = 0, hi = n - 1, mid, b, r ;
++    phi_pk_desc_t *x ;
++    int a_js, a_je, a_ks, a_ke, a_is, a_ie, jms, jme, kms, kme, ims, ime, p0, outer ;
++    while ( lo < hi ) {                 /* largest d with first[d] <= q */
++      mid = ( lo + hi + 1 ) / 2 ;
++      if ( phi_pk_q[mid].first <= q ) lo = mid ; else hi = mid - 1 ;
++    }
++    x = &phi_pk_q[lo] ;
++    r = (int)( q - x->first ) ;
++    b = 0 ;
++    if ( r >= x->nit[0] ) { r -= x->nit[0] ; b = 1 ; }
++    a_js = x->js[b] ; a_je = x->je[b] ; a_ks = x->ks[b] ; a_ke = x->ke[b] ; a_is = x->is[b] ; a_ie = x->ie[b] ;
++    jms = x->jms ; jme = x->jme ; kms = x->kms ; kme = x->kme ; ims = x->ims ; ime = x->ime ;
++    if ( x->memorder == DATA_ORDER_XZY ) {
++      outer = a_js + r ;
++      p0 = r * ( a_ie - a_is + 1 ) * ( a_ke - a_ks + 1 ) + 1 ;
++      F_PACK_IKJ_ROW ( x->inbuf, (int *)x->ob[b], &outer, &a_ks, &a_ke, &a_is, &a_ie, &p0, &jms, &jme, &kms, &kme, &ims, &ime ) ;
++    } else {
++      outer = a_ks + r ;
++      p0 = r * ( a_ie - a_is + 1 ) * ( a_je - a_js + 1 ) + 1 ;
++      F_PACK_IJK_ROW ( x->inbuf, (int *)x->ob[b], &outer, &a_js, &a_je, &a_is, &a_ie, &p0, &jms, &jme, &kms, &kme, &ims, &ime ) ;
++    }
++  }
++}
++
++/* returns the number of outer iterations of a block (> 0 and n, nr > 0), or 0 when the block must not be deferred */
++static int phi_pk_block_ok ( int memorder, int js, int je, int ks, int ke, int is, int ie )
++{
++  if ( memorder == DATA_ORDER_XZY ) { return ( ie - is + 1 > 0 && ke - ks + 1 > 0 && je - js + 1 > 0 ) ? je - js + 1 : 0 ; }
++  if ( memorder == DATA_ORDER_XYZ ) { return ( ie - is + 1 > 0 && je - js + 1 > 0 && ke - ks + 1 > 0 ) ? ke - ks + 1 : 0 ; }
++  return 0 ;
++}
++
++static void phi_pk_fill ( phi_pk_desc_t *x, int b, int proc, int off, int js, int je, int ks, int ke, int is, int ie )
++{
++  x->proc[b] = proc ; x->off[b] = off ;
++  x->js[b] = js ; x->je[b] = je ; x->ks[b] = ks ; x->ke[b] = ke ; x->is[b] = is ; x->ie[b] = ie ;
++}
++
++/* one or two blocks (proc2 < 0: none).  Returns 1 when deferred (cursor counts stored in *wc1, *wc2), else 0 and nothing recorded. */
++static int phi_pk_defer ( int *buf, int memorder, int other,
++                          int proc1, int off1, int js1, int je1, int ks1, int ke1, int is1, int ie1,
++                          int proc2, int off2, int js2, int je2, int ks2, int ke2, int is2, int ie2,
++                          int jms, int jme, int kms, int kme, int ims, int ime, int *wc1, int *wc2 )
++{
++  phi_pk_desc_t *x ;
++  int n1 = phi_pk_block_ok ( memorder, js1, je1, ks1, ke1, is1, ie1 ), n2 = 0 ;
++  if ( n1 <= 0 ) return 0 ;
++  if ( proc1 == other || ( proc2 >= 0 && proc1 == proc2 ) ) return 0 ;     /* both directions to the same rank: overlapping destination slices, keep the sequential path */
++  if ( proc2 >= 0 ) { n2 = phi_pk_block_ok ( memorder, js2, je2, ks2, ke2, is2, ie2 ) ; if ( n2 <= 0 ) return 0 ; }
++  if ( phi_pk_n >= PHI_PK_MAXDESC ) phi_pk_flush () ;
++  x = &phi_pk_q[phi_pk_n++] ;
++  x->inbuf = buf ; x->memorder = memorder ;
++  x->jms = jms ; x->jme = jme ; x->kms = kms ; x->kme = kme ; x->ims = ims ; x->ime = ime ;
++  phi_pk_fill ( x, 0, proc1, off1, js1, je1, ks1, ke1, is1, ie1 ) ;
++  if ( proc2 >= 0 ) phi_pk_fill ( x, 1, proc2, off2, js2, je2, ks2, ke2, is2, ie2 ) ; else x->proc[1] = -1 ;
++  x->nit[0] = n1 ; x->nit[1] = n2 ;
++  x->first = phi_pk_total ; phi_pk_total += n1 + n2 ;
++  *wc1 = ( ie1 - is1 + 1 ) * ( je1 - js1 + 1 ) * ( ke1 - ks1 + 1 ) ;
++  *wc2 = ( proc2 >= 0 ) ? ( ie2 - is2 + 1 ) * ( je2 - js2 + 1 ) * ( ke2 - ks2 + 1 ) : 0 ;
++  return 1 ;
++}
++#endif
++
+ #define ORIG_RSL_CUTOFF 10000
+ 
+ void RSL_LITE_ERROR_DUP1 ( int *me , int *size )
+@@ -299,6 +449,24 @@
+ #endif
+ }
+ 
++/* Sirocco K15 (neighbour cache): cache MPI_Cart_shift neighbours per (Fortran communicator handle, dimension).
++   Safe because every communicator RSL_LITE halos use is a non-periodic Cartesian communicator created once in setup_dm (frame/module_dm.F,
++   mpi_cart_create) and never freed or re-created (no MPI_Comm_free in the WRF/RSL_LITE sources), so (handle, dim) -> (lower, upper) is constant.
++   Called only from serial code (master thread outside parallel regions) like the rest of RSL_LITE; direct-mapped, a mismatching key just recomputes. */
++#ifndef STUBMPI
++#define PHI_CART_SLOTS 64
++static int phi_cart_key[PHI_CART_SLOTS][2], phi_cart_lo[PHI_CART_SLOTS][2], phi_cart_hi[PHI_CART_SLOTS][2], phi_cart_ok[PHI_CART_SLOTS][2] ;
++static int phi_cart_shift ( int fcomm, MPI_Comm comm, int dim, int * lo, int * hi )
++{
++  int s = fcomm & ( PHI_CART_SLOTS - 1 ), r = 0 ;
++  if ( dim < 0 || dim > 1 ) return MPI_Cart_shift ( comm, dim, 1, lo, hi ) ;
++  if ( phi_cart_ok[s][dim] && phi_cart_key[s][dim] == fcomm ) { *lo = phi_cart_lo[s][dim] ; *hi = phi_cart_hi[s][dim] ; return 0 ; }
++  r = MPI_Cart_shift ( comm, dim, 1, lo, hi ) ;
++  if ( r == 0 ) { phi_cart_key[s][dim] = fcomm ; phi_cart_lo[s][dim] = *lo ; phi_cart_hi[s][dim] = *hi ; phi_cart_ok[s][dim] = 1 ; }
++  return r ;
++}
++#endif
++
+ static int yp_curs, ym_curs, xp_curs, xm_curs ;
+ static int yp_curs_recv, ym_curs_recv, xp_curs_recv, xm_curs_recv ;
+ 
+@@ -335,6 +503,9 @@
+   comm0 = &dummy_comm ;
+   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
+ 
++#if PHI_HALO_BATCH
++  phi_pk_flush () ;
++#endif
+   shw = *shw0 ;          /* logical half-width of stencil */
+   xy = *xy0 ;              /* 0 = y , 1 = x */
+   sendbegm = *sendbegm0 ;  /* send index of sten copy (edge = 1), lower/left */
+@@ -365,7 +536,7 @@
+              typesizeI*(ipe-ips+1+2*shw)*shw*(n3dI*(kpe-kps+1)+n2dI) +
+              typesizeD*(ipe-ips+1+2*shw)*shw*(n3dD*(kpe-kps+1)+n2dD) +
+              typesizeL*(ipe-ips+1+2*shw)*shw*(n3dL*(kpe-kps+1)+n2dL) ;
+-    MPI_Cart_shift ( *comm0, 0, 1, &ym, &yp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 0, &ym, &yp ) ;
+     if ( yp != MPI_PROC_NULL ) {
+        buffer_for_proc ( yp , nbytes_y_recv, RSL_RECVBUF ) ;
+        buffer_for_proc ( yp , nbytes, RSL_SENDBUF ) ;
+@@ -385,7 +556,7 @@
+              typesizeI*(jpe-jps+1+2*shw)*shw*(n3dI*(kpe-kps+1)+n2dI) +
+              typesizeD*(jpe-jps+1+2*shw)*shw*(n3dD*(kpe-kps+1)+n2dD) +
+              typesizeL*(jpe-jps+1+2*shw)*shw*(n3dL*(kpe-kps+1)+n2dL) ;
+-    MPI_Cart_shift ( *comm0, 1, 1, &xm, &xp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 1, &xm, &xp ) ;
+     if ( xp != MPI_PROC_NULL ) {
+        buffer_for_proc ( xp , nbytes_x_recv, RSL_RECVBUF ) ;
+        buffer_for_proc ( xp , nbytes, RSL_SENDBUF ) ;
+@@ -432,7 +603,7 @@
+ 
+ #ifndef STUBMPI
+   MPI_Comm comm, *comm0, dummy_comm ;
+-  int js, je, ks, ke, is, ie, wcount ;
++  int js, je, ks, ke, is, ie, wcount, wc2 ;
+ 
+   comm0 = &dummy_comm ;
+   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
+@@ -467,8 +638,61 @@
+   if ( ips <= ipe && jps <= jpe ) {
+ 
+   if ( np_y > 1 && xy == 0 ) {
+-    MPI_Cart_shift( *comm0 , 0, 1, &ym, &yp ) ;
+-    if ( yp != MPI_PROC_NULL && jpe <= jde  && jde != jpe ) {
++    int fused_y = 0 ;
++    phi_cart_shift( *Fcomm0, *comm0, 0, &ym, &yp ) ;
++#if PHI_HALO_FUSE
++    /* Sirocco K15: both neighbours present and both halves non-empty -> one fused two-block call (same source, destination, order per block) */
++    if ( typesize == 4 && yp != MPI_PROC_NULL && ym != MPI_PROC_NULL && yp != ym
++         && jpe <= jde && jde != jpe && jps >= jds && jps != jds
++         && ( pu == 0 ? ( sendwp > 0 && sendwm > 0 ) : ( recvwp > 0 && recvwm > 0 ) ) ) {
++      int js1, je1, js2, je2, wc1, wc2 ;
++      char *pyp, *pym ;
++      ks = kps ; ke = kpe ;
++      is = IMAX(ips-shw) ; ie = IMIN(ipe+shw) ;
++      pyp = buffer_for_proc( yp , 0 , da_buf ) ;
++      pym = buffer_for_proc( ym , 0 , da_buf ) ;
++      if ( pu == 0 ) {
++        je1 = jpe - sendbegp + 1 ; js1 = je1 - sendwp + 1 ;       /* Y pack up   (as the original) */
++        js2 = jps+sendbegm-1 ; je2 = js2 + sendwm -1 ;            /* Y pack dn   (as the original) */
++        nbytes = buffer_size_for_proc( yp, da_buf ) ;
++        if ( yp_curs + RANGE( js1, je1, kps, kpe, ips-shw, ipe+shw, 1, typesize ) > nbytes ) {
++#ifndef MS_SUA
++          fprintf(stderr,"memory overwrite in rsl_lite_pack, Y pack up, %d > %d\n",
++              yp_curs + RANGE( js1, je1, kps, kpe, ips-shw, ipe+shw, 1, typesize ), nbytes ) ;
++#endif
++          MPI_Abort(MPI_COMM_WORLD, 99) ;
++        }
++        nbytes = buffer_size_for_proc( ym, da_buf ) ;
++        if ( ym_curs + RANGE( js2, je2, kps, kpe, ips-shw, ipe+shw, 1, typesize ) > nbytes ) {
++#ifndef  MS_SUA
++          fprintf(stderr,"memory overwrite in rsl_lite_pack, Y pack dn, %d > %d\n",
++              ym_curs + RANGE( js2, je2, kps, kpe, ips-shw, ipe+shw, 1, typesize ), nbytes ) ;
++#endif
++          MPI_Abort(MPI_COMM_WORLD, 99) ;
++        }
++#if PHI_HALO_BATCH
++        if ( !phi_pk_defer ( (int * )buf, *imemord, -1, yp, yp_curs, js1, je1, ks, ke, is, ie, ym, ym_curs, js2, je2, ks, ke, is, ie,
++                             jms, jme, kms, kme, ims, ime, &wc1, &wc2 ) )
++#endif
++        F_PACK_INT_2 ( (int * )buf, (int * )(pyp+yp_curs), (int * )(pym+ym_curs), imemord,
++                       &js1, &je1, &ks, &ke, &is, &ie, &js2, &je2, &ks, &ke, &is, &ie,
++                       &jms,&jme,&kms,&kme,&ims,&ime, &wc1, &wc2 ) ;
++        yp_curs += wc1*typesize ; ym_curs += wc2*typesize ;
++        fused_y = 1 ;
++      } else {
++        js1 = jpe+recvbegp ; je1 = js1 + recvwp - 1 ;              /* Y unpack up (as the original) */
++        je2 = jps-recvbegm ; js2 = je2 - recvwm + 1 ;              /* Y unpack dn (as the original) */
++        if ( je2 < js1 ) {                                         /* destination row ranges disjoint (always true for a halo) */
++          F_UNPACK_INT_2 ( (int * )(pyp+yp_curs), (int * )(pym+ym_curs), (int * )buf, imemord,
++                           &js1, &je1, &ks, &ke, &is, &ie, &js2, &je2, &ks, &ke, &is, &ie,
++                           &jms,&jme,&kms,&kme,&ims,&ime, &wc1, &wc2 ) ;
++          yp_curs += wc1*typesize ; ym_curs += wc2*typesize ;
++          fused_y = 1 ;
++        }
++      }
++    }
++#endif
++    if ( !fused_y && yp != MPI_PROC_NULL && jpe <= jde  && jde != jpe ) {
+       p = buffer_for_proc( yp , 0 , da_buf ) ;
+       if ( pu == 0 ) {
+         if ( sendwp > 0 ) {
+@@ -489,6 +713,10 @@
+             yp_curs += wcount*typesize ;
+           }
+ 	  else if ( typesize == 4 ) {
++#if PHI_HALO_BATCH
++            if ( !phi_pk_defer ( (int * )buf, *imemord, ym, yp, yp_curs, js, je, ks, ke, is, ie, -1, 0, 0, 0, 0, 0, 0, 0,
++                                 jms, jme, kms, kme, ims, ime, &wcount, &wc2 ) )
++#endif
+             F_PACK_INT ( (int * )buf, (int * )(p+yp_curs), imemord, &js, &je, &ks, &ke, &is, &ie,
+                                                &jms,&jme,&kms,&kme,&ims,&ime, &wcount ) ;
+             yp_curs += wcount*typesize ;
+@@ -522,7 +750,7 @@
+ 	}
+       }
+     }
+-    if ( ym != MPI_PROC_NULL && jps >= jds  && jps != jds ) {
++    if ( !fused_y && ym != MPI_PROC_NULL && jps >= jds  && jps != jds ) {
+       p = buffer_for_proc( ym , 0 , da_buf ) ;
+       if ( pu == 0 ) {
+         if ( sendwm > 0 ) {
+@@ -543,6 +771,10 @@
+             ym_curs += wcount*typesize ;
+           }
+ 	  else if ( typesize == 4 ) {
++#if PHI_HALO_BATCH
++            if ( !phi_pk_defer ( (int * )buf, *imemord, yp, ym, ym_curs, js, je, ks, ke, is, ie, -1, 0, 0, 0, 0, 0, 0, 0,
++                                 jms, jme, kms, kme, ims, ime, &wcount, &wc2 ) )
++#endif
+             F_PACK_INT ( (int * )buf, (int * )(p+ym_curs), imemord, &js, &je, &ks, &ke, &is, &ie,
+                                                &jms,&jme,&kms,&kme,&ims,&ime, &wcount ) ;
+             ym_curs += wcount*typesize ;
+@@ -579,8 +811,61 @@
+   }
+ 
+   if ( np_x > 1 && xy == 1 ) {
+-    MPI_Cart_shift( *comm0, 1, 1, &xm, &xp ) ;
+-    if ( xp != MPI_PROC_NULL  && ipe <= ide && ide != ipe ) {
++    int fused_x = 0 ;
++    phi_cart_shift( *Fcomm0, *comm0, 1, &xm, &xp ) ;
++#if PHI_HALO_FUSE
++    /* Sirocco K15: X counterpart of the Y fusion above (right = xp is block 1, left = xm is block 2, as the original order) */
++    if ( typesize == 4 && xp != MPI_PROC_NULL && xm != MPI_PROC_NULL && xp != xm
++         && ipe <= ide && ide != ipe && ips >= ids && ids != ips
++         && ( pu == 0 ? ( sendwp > 0 && sendwm > 0 ) : ( recvwp > 0 && recvwm > 0 ) ) ) {
++      int is1, ie1, is2, ie2, wc1, wc2 ;
++      char *pxp, *pxm ;
++      js = JMAX(jps-shw) ; je = JMIN(jpe+shw) ;
++      ks = kps           ; ke = kpe ;
++      pxp = buffer_for_proc( xp , 0 , da_buf ) ;
++      pxm = buffer_for_proc( xm , 0 , da_buf ) ;
++      if ( pu == 0 ) {
++        ie1 = ipe - sendbegp + 1 ; is1 = ie1 - sendwp + 1 ;        /* X pack right (as the original) */
++        is2 = ips+sendbegm-1 ; ie2 = is2 + sendwm-1 ;              /* X pack left  (as the original) */
++        nbytes = buffer_size_for_proc( xp, da_buf ) ;
++        if ( xp_curs + RANGE( js, je, kps, kpe, ipe-shw+1, ipe, 1, typesize ) > nbytes ) {
++#ifndef MS_SUA
++          fprintf(stderr,"memory overwrite in rsl_lite_pack, X pack right, %d > %d\n",
++              xp_curs + RANGE( js, je, kps, kpe, ipe-shw+1, ipe, 1, typesize ), nbytes ) ;
++#endif
++          MPI_Abort(MPI_COMM_WORLD, 99) ;
++        }
++        nbytes = buffer_size_for_proc( xm, da_buf ) ;
++        if ( xm_curs + RANGE( js, je, kps, kpe, ips, ips+shw-1, 1, typesize ) > nbytes ) {
++#ifndef MS_SUA
++          fprintf(stderr,"memory overwrite in rsl_lite_pack, X left , %d > %d\n",
++              xm_curs + RANGE( js, je, kps, kpe, ips, ips+shw-1, 1, typesize ), nbytes ) ;
++#endif
++          MPI_Abort(MPI_COMM_WORLD, 99) ;
++        }
++#if PHI_HALO_BATCH
++        if ( !phi_pk_defer ( (int * )buf, *imemord, -1, xp, xp_curs, js, je, ks, ke, is1, ie1, xm, xm_curs, js, je, ks, ke, is2, ie2,
++                             jms, jme, kms, kme, ims, ime, &wc1, &wc2 ) )
++#endif
++        F_PACK_INT_2 ( (int * )buf, (int * )(pxp+xp_curs), (int * )(pxm+xm_curs), imemord,
++                       &js, &je, &ks, &ke, &is1, &ie1, &js, &je, &ks, &ke, &is2, &ie2,
++                       &jms,&jme,&kms,&kme,&ims,&ime, &wc1, &wc2 ) ;
++        xp_curs += wc1*typesize ; xm_curs += wc2*typesize ;
++        fused_x = 1 ;
++      } else {
++        is1 = ipe+recvbegp ; ie1 = is1 + recvwp - 1 ;              /* X unpack right (as the original) */
++        ie2 = ips-recvbegm ; is2 = ie2 - recvwm + 1 ;              /* X unpack left  (as the original) */
++        if ( ie2 < is1 ) {                                         /* destination column ranges disjoint (always true for a halo) */
++          F_UNPACK_INT_2 ( (int * )(pxp+xp_curs), (int * )(pxm+xm_curs), (int * )buf, imemord,
++                           &js, &je, &ks, &ke, &is1, &ie1, &js, &je, &ks, &ke, &is2, &ie2,
++                           &jms,&jme,&kms,&kme,&ims,&ime, &wc1, &wc2 ) ;
++          xp_curs += wc1*typesize ; xm_curs += wc2*typesize ;
++          fused_x = 1 ;
++        }
++      }
++    }
++#endif
++    if ( !fused_x && xp != MPI_PROC_NULL  && ipe <= ide && ide != ipe ) {
+       p = buffer_for_proc( xp , 0 , da_buf ) ;
+       if ( pu == 0 ) {
+         if ( sendwp > 0 ) {
+@@ -601,6 +886,10 @@
+             xp_curs += wcount*typesize ;
+           }
+ 	  else if ( typesize == 4 ) {
++#if PHI_HALO_BATCH
++            if ( !phi_pk_defer ( (int * )buf, *imemord, xm, xp, xp_curs, js, je, ks, ke, is, ie, -1, 0, 0, 0, 0, 0, 0, 0,
++                                 jms, jme, kms, kme, ims, ime, &wcount, &wc2 ) )
++#endif
+             F_PACK_INT ( (int * )buf, (int * )(p+xp_curs), imemord, &js, &je, &ks, &ke, &is, &ie,
+                                                &jms,&jme,&kms,&kme,&ims,&ime, &wcount ) ;
+             xp_curs += wcount*typesize ;
+@@ -636,7 +925,7 @@
+         }
+       }
+     }
+-    if ( xm != MPI_PROC_NULL  && ips >= ids && ids != ips ) {
++    if ( !fused_x && xm != MPI_PROC_NULL  && ips >= ids && ids != ips ) {
+       p = buffer_for_proc( xm , 0 , da_buf ) ;
+       if ( pu == 0 ) {
+         if ( sendwm > 0 ) {
+@@ -657,6 +946,10 @@
+             xm_curs += wcount*typesize ;
+           }
+ 	  else if ( typesize == 4 ) {
++#if PHI_HALO_BATCH
++            if ( !phi_pk_defer ( (int * )buf, *imemord, xp, xm, xm_curs, js, je, ks, ke, is, ie, -1, 0, 0, 0, 0, 0, 0, 0,
++                                 jms, jme, kms, kme, ims, ime, &wcount, &wc2 ) )
++#endif
+             F_PACK_INT ( (int * )buf, (int * )(p+xm_curs), imemord, &js, &je, &ks, &ke, &is, &ie,
+                                                &jms,&jme,&kms,&kme,&ims,&ime, &wcount ) ;
+             xm_curs += wcount*typesize ;
+@@ -763,7 +1056,7 @@
+   if ( ips <= ipe && jps <= jpe ) {
+ 
+   if ( np_y > 1 && xy == 0 ) {
+-    MPI_Cart_shift( *comm0 , 0, 1, &ym, &yp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 0, &ym, &yp ) ;
+     if ( yp != MPI_PROC_NULL && jpe <= jde  && jde != jpe ) {
+       p = buffer_for_proc( yp , 0 , da_buf ) ;
+       if ( pu != 0 ) {
+@@ -875,7 +1168,7 @@
+   }
+ 
+   if ( np_x > 1 && xy == 1 ) {
+-    MPI_Cart_shift( *comm0, 1, 1, &xm, &xp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 1, &xm, &xp ) ;
+     if ( xp != MPI_PROC_NULL  && ipe <= ide && ide != ipe ) {
+       p = buffer_for_proc( xp , 0 , da_buf ) ;
+       if ( pu != 0 ) {
+@@ -1009,9 +1302,12 @@
+ 
+   comm0 = &dummy_comm ;
+   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
++#if PHI_HALO_BATCH
++  phi_pk_flush () ;
++#endif
+   comm = *comm0 ; me = *me0 ; np = *np0 ; np_x = *np_x0 ; np_y = *np_y0 ;
+   if ( np_y > 1 ) {
+-    MPI_Cart_shift( *comm0, 0, 1, &ym, &yp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 0, &ym, &yp ) ;
+     if ( yp != MPI_PROC_NULL && *recvw_p > 0 ) {
+       ierr=MPI_Irecv ( buffer_for_proc( yp, yp_curs_recv, RSL_RECVBUF ), yp_curs_recv, MPI_CHAR, yp, me, comm, &yp_recv ) ;
+     }
+@@ -1047,9 +1343,12 @@
+ 
+   comm0 = &dummy_comm ;
+   *comm0 = MPI_Comm_f2c( *Fcomm0 ) ;
++#if PHI_HALO_BATCH
++  phi_pk_flush () ;
++#endif
+   comm = *comm0 ; me = *me0 ; np = *np0 ; np_x = *np_x0 ; np_y = *np_y0 ;
+   if ( np_x > 1 ) {
+-    MPI_Cart_shift( *comm0, 1, 1, &xm, &xp ) ;
++    phi_cart_shift( *Fcomm0, *comm0, 1, &xm, &xp ) ;
+     if ( xp != MPI_PROC_NULL && *recvw_p > 0 ) {
+       MPI_Irecv ( buffer_for_proc( xp, xp_curs_recv, RSL_RECVBUF ), xp_curs_recv, MPI_CHAR, xp, me, comm, &xp_recv ) ;
+     }
+diff -u a/external/RSL_LITE/f_pack.F90 b/external/RSL_LITE/f_pack.F90
+--- a/external/RSL_LITE/f_pack.F90
++++ b/external/RSL_LITE/f_pack.F90
+@@ -133,7 +133,337 @@
+         RETURN
+       END SUBROUTINE f_unpack_lint
+ 
++!Sirocco K15: two-block halo entries, one OpenMP parallel region for both halves of a direction
++      SUBROUTINE f_pack_int_2 ( inbuf, outbuf1, outbuf2, memorder,              &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        USE duplicate_of_driver_constants
++        IMPLICIT NONE
++        INTEGER, INTENT(IN) ::  memorder
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf(*), outbuf1(*), outbuf2(*)
++        SELECT CASE ( memorder )
++          CASE ( DATA_ORDER_XZY )
++            CALL f_pack_int_ikj_2( inbuf, outbuf1, outbuf2,                                   &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++          CASE ( DATA_ORDER_XYZ )
++            CALL f_pack_int_ijk_2( inbuf, outbuf1, outbuf2,                                   &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++          CASE DEFAULT
++            ! other memory orders: the original two sequential calls (unchanged behaviour)
++            CALL f_pack_int ( inbuf, outbuf1, memorder, js1, je1, ks1, ke1, is1, ie1,          &
++     &                jms, jme, kms, kme, ims, ime, curs1 )
++            CALL f_pack_int ( inbuf, outbuf2, memorder, js2, je2, ks2, ke2, is2, ie2,          &
++     &                jms, jme, kms, kme, ims, ime, curs2 )
++        END SELECT
++        RETURN
++      END SUBROUTINE f_pack_int_2
++
++      SUBROUTINE f_unpack_int_2 ( inbuf1, inbuf2, outbuf, memorder,              &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        USE duplicate_of_driver_constants
++        IMPLICIT NONE
++        INTEGER, INTENT(IN) ::  memorder
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf1(*), inbuf2(*), outbuf(*)
++        SELECT CASE ( memorder )
++          CASE ( DATA_ORDER_XZY )
++            CALL f_unpack_int_ikj_2( inbuf1, inbuf2, outbuf,                                   &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++          CASE ( DATA_ORDER_XYZ )
++            CALL f_unpack_int_ijk_2( inbuf1, inbuf2, outbuf,                                   &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++          CASE DEFAULT
++            ! other memory orders: the original two sequential calls (unchanged behaviour)
++            CALL f_unpack_int ( inbuf1, outbuf, memorder, js1, je1, ks1, ke1, is1, ie1,          &
++     &                jms, jme, kms, kme, ims, ime, curs1 )
++            CALL f_unpack_int ( inbuf2, outbuf, memorder, js2, je2, ks2, ke2, is2, ie2,          &
++     &                jms, jme, kms, kme, ims, ime, curs2 )
++        END SELECT
++        RETURN
++      END SUBROUTINE f_unpack_int_2
++
++      SUBROUTINE f_pack_int_ikj_row ( inbuf, outbuf, j, ks, ke, is, ie, p0,       &
++     &                jms, jme, kms, kme, ims, ime )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER inbuf(ims:ime,kms:kme,jms:jme), outbuf(*)
++        INTEGER j, ks, ke, is, ie, p0
++        ! Local (Sirocco K15: one OMP iteration of the two-block entries; identical to one iteration of the K7 routine)
++        INTEGER i, k, p
++        INTEGER n, nr, ss, ds, ok
++        INTEGER, EXTERNAL :: phi_pk_pack
++        n  = ie-is+1
++        nr = ke-ks+1
++        ss = ime-ims+1
++        ds = ie-is+1
++        p  = p0
++        ok = 0
++        IF ( n > 0 .AND. nr > 0 ) THEN
++          ok = phi_pk_pack( inbuf(is,ks,j), outbuf(p), n, nr, ss, ds )
++          IF ( ok /= 0 ) p = p + n*nr
++        ENDIF
++        IF ( ok == 0 ) THEN
++          DO k = ks, ke
++            DO i = is, ie
++              outbuf(p) = inbuf(i,k,j)
++              p = p + 1
++            ENDDO
++          ENDDO
++        ENDIF
++        RETURN
++      END SUBROUTINE f_pack_int_ikj_row
++
++      SUBROUTINE f_pack_int_ikj_2 ( inbuf, outbuf1, outbuf2,                  &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf(ims:ime,kms:kme,jms:jme), outbuf1(*), outbuf2(*)
++        ! Local
++        INTEGER q, nit1, nit2
++        ! Sirocco K15: both halves (up/down or left/right) of one halo direction in ONE parallel region.
++        ! Iteration q = 0..nit1-1 is outer index js1+q of block 1, q = nit1..nit1+nit2-1 is outer index js2+(q-nit1) of block 2.
++        ! Each iteration is exactly one iteration of the k7 routine (f_pack_int_ikj_row) on the same source, destination and packed offset.
++        nit1 = MAX( 0, je1-js1+1 )
++        nit2 = MAX( 0, je2-js2+1 )
++!$OMP PARALLEL PRIVATE (q) IF (nit1+nit2 > 1)
++!$OMP DO SCHEDULE(STATIC)
++        DO q = 0, nit1+nit2-1
++          IF ( q < nit1 ) THEN
++            CALL f_pack_int_ikj_row ( inbuf, outbuf1, js1+q, ks1, ke1, is1, ie1,   &
++     &                q*(ie1-is1+1)*(ke1-ks1+1)+1,                  &
++     &                jms, jme, kms, kme, ims, ime )
++          ELSE
++            CALL f_pack_int_ikj_row ( inbuf, outbuf2, js2+(q-nit1), ks2, ke2, is2, ie2,   &
++     &                (q-nit1)*(ie2-is2+1)*(ke2-ks2+1)+1,           &
++     &                jms, jme, kms, kme, ims, ime )
++          ENDIF
++        ENDDO
++!$OMP END DO NOWAIT
++!$OMP END PARALLEL
++        curs1 = (ie1-is1+1)*(je1-js1+1)*(ke1-ks1+1)
++        curs2 = (ie2-is2+1)*(je2-js2+1)*(ke2-ks2+1)
++        RETURN
++      END SUBROUTINE f_pack_int_ikj_2
++
++      SUBROUTINE f_unpack_int_ikj_row ( inbuf, outbuf, j, ks, ke, is, ie, p0,       &
++     &                jms, jme, kms, kme, ims, ime )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER outbuf(ims:ime,kms:kme,jms:jme), inbuf(*)
++        INTEGER j, ks, ke, is, ie, p0
++        ! Local (Sirocco K15: one OMP iteration of the two-block entries; identical to one iteration of the K7 routine)
++        INTEGER i, k, p
++        INTEGER n, nr, ss, ds, ok
++        INTEGER, EXTERNAL :: phi_pk_unpack
++        n  = ie-is+1
++        nr = ke-ks+1
++        ss = ime-ims+1
++        ds = ie-is+1
++        p  = p0
++        ok = 0
++        IF ( n > 0 .AND. nr > 0 ) THEN
++          ok = phi_pk_unpack( inbuf(p), outbuf(is,ks,j), n, nr, ds, ss )
++          IF ( ok /= 0 ) p = p + n*nr
++        ENDIF
++        IF ( ok == 0 ) THEN
++          DO k = ks, ke
++            DO i = is, ie
++              outbuf(i,k,j) = inbuf(p)
++              p = p + 1
++            ENDDO
++          ENDDO
++        ENDIF
++        RETURN
++      END SUBROUTINE f_unpack_int_ikj_row
++
++      SUBROUTINE f_unpack_int_ikj_2 ( inbuf1, inbuf2, outbuf,                  &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf1(*), inbuf2(*), outbuf(ims:ime,kms:kme,jms:jme)
++        ! Local
++        INTEGER q, nit1, nit2
++        ! Sirocco K15: both halves (up/down or left/right) of one halo direction in ONE parallel region.
++        ! Iteration q = 0..nit1-1 is outer index js1+q of block 1, q = nit1..nit1+nit2-1 is outer index js2+(q-nit1) of block 2.
++        ! Each iteration is exactly one iteration of the k7 routine (f_unpack_int_ikj_row) on the same source, destination and packed offset.
++        nit1 = MAX( 0, je1-js1+1 )
++        nit2 = MAX( 0, je2-js2+1 )
++!$OMP PARALLEL PRIVATE (q) IF (nit1+nit2 > 1)
++!$OMP DO SCHEDULE(STATIC)
++        DO q = 0, nit1+nit2-1
++          IF ( q < nit1 ) THEN
++            CALL f_unpack_int_ikj_row ( inbuf1, outbuf, js1+q, ks1, ke1, is1, ie1,   &
++     &                q*(ie1-is1+1)*(ke1-ks1+1)+1,                  &
++     &                jms, jme, kms, kme, ims, ime )
++          ELSE
++            CALL f_unpack_int_ikj_row ( inbuf2, outbuf, js2+(q-nit1), ks2, ke2, is2, ie2,   &
++     &                (q-nit1)*(ie2-is2+1)*(ke2-ks2+1)+1,           &
++     &                jms, jme, kms, kme, ims, ime )
++          ENDIF
++        ENDDO
++!$OMP END DO NOWAIT
++!$OMP END PARALLEL
++        curs1 = (ie1-is1+1)*(je1-js1+1)*(ke1-ks1+1)
++        curs2 = (ie2-is2+1)*(je2-js2+1)*(ke2-ks2+1)
++        RETURN
++      END SUBROUTINE f_unpack_int_ikj_2
++
++      SUBROUTINE f_pack_int_ijk_row ( inbuf, outbuf, k, js, je, is, ie, p0,       &
++     &                jms, jme, kms, kme, ims, ime )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER inbuf(ims:ime,jms:jme,kms:kme), outbuf(*)
++        INTEGER k, js, je, is, ie, p0
++        ! Local (Sirocco K15: one OMP iteration of the two-block entries; identical to one iteration of the K7 routine)
++        INTEGER i, j, p
++        INTEGER n, nr, ss, ds, ok
++        INTEGER, EXTERNAL :: phi_pk_pack
++        n  = ie-is+1
++        nr = je-js+1
++        ss = ime-ims+1
++        ds = ie-is+1
++        p  = p0
++        ok = 0
++        IF ( n > 0 .AND. nr > 0 ) THEN
++          ok = phi_pk_pack( inbuf(is,js,k), outbuf(p), n, nr, ss, ds )
++          IF ( ok /= 0 ) p = p + n*nr
++        ENDIF
++        IF ( ok == 0 ) THEN
++          DO j = js, je
++            DO i = is, ie
++              outbuf(p) = inbuf(i,j,k)
++              p = p + 1
++            ENDDO
++          ENDDO
++        ENDIF
++        RETURN
++      END SUBROUTINE f_pack_int_ijk_row
++
++      SUBROUTINE f_pack_int_ijk_2 ( inbuf, outbuf1, outbuf2,                  &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf(ims:ime,jms:jme,kms:kme), outbuf1(*), outbuf2(*)
++        ! Local
++        INTEGER q, nit1, nit2
++        ! Sirocco K15: both halves (up/down or left/right) of one halo direction in ONE parallel region.
++        ! Iteration q = 0..nit1-1 is outer index ks1+q of block 1, q = nit1..nit1+nit2-1 is outer index ks2+(q-nit1) of block 2.
++        ! Each iteration is exactly one iteration of the k7 routine (f_pack_int_ijk_row) on the same source, destination and packed offset.
++        nit1 = MAX( 0, ke1-ks1+1 )
++        nit2 = MAX( 0, ke2-ks2+1 )
++!$OMP PARALLEL PRIVATE (q) IF (nit1+nit2 > 1)
++!$OMP DO SCHEDULE(STATIC)
++        DO q = 0, nit1+nit2-1
++          IF ( q < nit1 ) THEN
++            CALL f_pack_int_ijk_row ( inbuf, outbuf1, ks1+q, js1, je1, is1, ie1,   &
++     &                q*(ie1-is1+1)*(je1-js1+1)+1,                  &
++     &                jms, jme, kms, kme, ims, ime )
++          ELSE
++            CALL f_pack_int_ijk_row ( inbuf, outbuf2, ks2+(q-nit1), js2, je2, is2, ie2,   &
++     &                (q-nit1)*(ie2-is2+1)*(je2-js2+1)+1,           &
++     &                jms, jme, kms, kme, ims, ime )
++          ENDIF
++        ENDDO
++!$OMP END DO NOWAIT
++!$OMP END PARALLEL
++        curs1 = (ie1-is1+1)*(je1-js1+1)*(ke1-ks1+1)
++        curs2 = (ie2-is2+1)*(je2-js2+1)*(ke2-ks2+1)
++        RETURN
++      END SUBROUTINE f_pack_int_ijk_2
++
++      SUBROUTINE f_unpack_int_ijk_row ( inbuf, outbuf, k, js, je, is, ie, p0,       &
++     &                jms, jme, kms, kme, ims, ime )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER outbuf(ims:ime,jms:jme,kms:kme), inbuf(*)
++        INTEGER k, js, je, is, ie, p0
++        ! Local (Sirocco K15: one OMP iteration of the two-block entries; identical to one iteration of the K7 routine)
++        INTEGER i, j, p
++        INTEGER n, nr, ss, ds, ok
++        INTEGER, EXTERNAL :: phi_pk_unpack
++        n  = ie-is+1
++        nr = je-js+1
++        ss = ime-ims+1
++        ds = ie-is+1
++        p  = p0
++        ok = 0
++        IF ( n > 0 .AND. nr > 0 ) THEN
++          ok = phi_pk_unpack( inbuf(p), outbuf(is,js,k), n, nr, ds, ss )
++          IF ( ok /= 0 ) p = p + n*nr
++        ENDIF
++        IF ( ok == 0 ) THEN
++          DO j = js, je
++            DO i = is, ie
++              outbuf(i,j,k) = inbuf(p)
++              p = p + 1
++            ENDDO
++          ENDDO
++        ENDIF
++        RETURN
++      END SUBROUTINE f_unpack_int_ijk_row
++
++      SUBROUTINE f_unpack_int_ijk_2 ( inbuf1, inbuf2, outbuf,                  &
++     &                js1, je1, ks1, ke1, is1, ie1,                        &
++     &                js2, je2, ks2, ke2, is2, ie2,                        &
++     &                jms, jme, kms, kme, ims, ime, curs1, curs2 )
++        IMPLICIT NONE
++        INTEGER jms, jme, kms, kme, ims, ime
++        INTEGER js1, je1, ks1, ke1, is1, ie1, js2, je2, ks2, ke2, is2, ie2, curs1, curs2
++        INTEGER inbuf1(*), inbuf2(*), outbuf(ims:ime,jms:jme,kms:kme)
++        ! Local
++        INTEGER q, nit1, nit2
++        ! Sirocco K15: both halves (up/down or left/right) of one halo direction in ONE parallel region.
++        ! Iteration q = 0..nit1-1 is outer index ks1+q of block 1, q = nit1..nit1+nit2-1 is outer index ks2+(q-nit1) of block 2.
++        ! Each iteration is exactly one iteration of the k7 routine (f_unpack_int_ijk_row) on the same source, destination and packed offset.
++        nit1 = MAX( 0, ke1-ks1+1 )
++        nit2 = MAX( 0, ke2-ks2+1 )
++!$OMP PARALLEL PRIVATE (q) IF (nit1+nit2 > 1)
++!$OMP DO SCHEDULE(STATIC)
++        DO q = 0, nit1+nit2-1
++          IF ( q < nit1 ) THEN
++            CALL f_unpack_int_ijk_row ( inbuf1, outbuf, ks1+q, js1, je1, is1, ie1,   &
++     &                q*(ie1-is1+1)*(je1-js1+1)+1,                  &
++     &                jms, jme, kms, kme, ims, ime )
++          ELSE
++            CALL f_unpack_int_ijk_row ( inbuf2, outbuf, ks2+(q-nit1), js2, je2, is2, ie2,   &
++     &                (q-nit1)*(ie2-is2+1)*(je2-js2+1)+1,           &
++     &                jms, jme, kms, kme, ims, ime )
++          ENDIF
++        ENDDO
++!$OMP END DO NOWAIT
++!$OMP END PARALLEL
++        curs1 = (ie1-is1+1)*(je1-js1+1)*(ke1-ks1+1)
++        curs2 = (ie2-is2+1)*(je2-js2+1)*(ke2-ks2+1)
++        RETURN
++      END SUBROUTINE f_unpack_int_ijk_2
++
+ !ikj
++#ifndef PHI_PK_PAR_MIN
++#define PHI_PK_PAR_MIN 0
++#endif
+       SUBROUTINE f_pack_int_ikj ( inbuf, outbuf, js, je, ks, ke,              &
+      &                is, ie, jms, jme, kms, kme, ims, ime, curs ) 
+         IMPLICIT NONE
+@@ -142,23 +472,40 @@
+         INTEGER js, je, ks, ke, is, ie, curs
+         ! Local
+         INTEGER i,j,k,p
+-!$OMP PARALLEL PRIVATE (i,j,k,p) 
++        ! Sirocco K7: strided 16-lane row copy (phi_pk_*); the original loops below remain the fallback
++        INTEGER phi_pk_n, phi_pk_nr, phi_pk_ss, phi_pk_ds, phi_pk_ok
++        INTEGER, EXTERNAL :: phi_pk_pack
++        LOGICAL phi_pk_par
++        phi_pk_n  = ie-is+1
++        phi_pk_nr = ke-ks+1
++        phi_pk_ss = ime-ims+1
++        phi_pk_ds = ie-is+1
++        phi_pk_par = ( phi_pk_n*phi_pk_nr*(je-js+1) >= PHI_PK_PAR_MIN )
++!$OMP PARALLEL PRIVATE (i,j,k,p,phi_pk_ok) IF (phi_pk_par)
+ #ifndef _OPENMP
+         p = 1
+ #endif
+-!$OMP DO SCHEDULE(RUNTIME) 
++!$OMP DO SCHEDULE(STATIC) 
+         DO j = js, je
+ #ifdef _OPENMP
+         p = (j-js)*(ie-is+1)*(ke-ks+1)+1
+ #endif
++          phi_pk_ok = 0
++          IF ( phi_pk_n > 0 .AND. phi_pk_nr > 0 ) THEN
++            phi_pk_ok = phi_pk_pack( inbuf(is,ks,j), outbuf(p), phi_pk_n, phi_pk_nr, &
++     &                             phi_pk_ss, phi_pk_ds )
++            IF ( phi_pk_ok /= 0 ) p = p + phi_pk_n*phi_pk_nr
++          ENDIF
++          IF ( phi_pk_ok == 0 ) THEN
+           DO k = ks, ke
+             DO i = is, ie
+               outbuf(p) = inbuf(i,k,j)
+               p = p + 1
+             ENDDO
+           ENDDO
++          ENDIF
+         ENDDO
+-!$OMP END DO
++!$OMP END DO NOWAIT
+ !$OMP END PARALLEL
+ 
+         curs = (ie-is+1)*(je-js+1)*(ke-ks+1)
+@@ -203,23 +550,40 @@
+         INTEGER js, je, ks, ke, is, ie, curs
+         ! Local
+         INTEGER i,j,k,p
+-!$OMP PARALLEL PRIVATE (i,j,k,p) 
++        ! Sirocco K7: strided 16-lane row copy (phi_pk_*); the original loops below remain the fallback
++        INTEGER phi_pk_n, phi_pk_nr, phi_pk_ss, phi_pk_ds, phi_pk_ok
++        INTEGER, EXTERNAL :: phi_pk_unpack
++        LOGICAL phi_pk_par
++        phi_pk_n  = ie-is+1
++        phi_pk_nr = ke-ks+1
++        phi_pk_ss = ime-ims+1
++        phi_pk_ds = ie-is+1
++        phi_pk_par = ( phi_pk_n*phi_pk_nr*(je-js+1) >= PHI_PK_PAR_MIN )
++!$OMP PARALLEL PRIVATE (i,j,k,p,phi_pk_ok) IF (phi_pk_par)
+ #ifndef _OPENMP
+         p = 1
+ #endif
+-!$OMP DO SCHEDULE(RUNTIME) 
++!$OMP DO SCHEDULE(STATIC) 
+         DO j = js, je
+ #ifdef _OPENMP
+         p = (j-js)*(ie-is+1)*(ke-ks+1)+1
+ #endif
++          phi_pk_ok = 0
++          IF ( phi_pk_n > 0 .AND. phi_pk_nr > 0 ) THEN
++            phi_pk_ok = phi_pk_unpack( inbuf(p), outbuf(is,ks,j), phi_pk_n, phi_pk_nr, &
++     &                             phi_pk_ds, phi_pk_ss )
++            IF ( phi_pk_ok /= 0 ) p = p + phi_pk_n*phi_pk_nr
++          ENDIF
++          IF ( phi_pk_ok == 0 ) THEN
+           DO k = ks, ke
+             DO i = is, ie
+               outbuf(i,k,j) = inbuf(p)
+               p = p + 1
+             ENDDO
+           ENDDO
++          ENDIF
+         ENDDO
+-!$OMP END DO
++!$OMP END DO NOWAIT
+ !$OMP END PARALLEL
+         curs = (ie-is+1)*(je-js+1)*(ke-ks+1)
+         RETURN
+@@ -385,23 +749,40 @@
+         INTEGER js, je, ks, ke, is, ie, curs
+         ! Local
+         INTEGER i,j,k,p
+-!$OMP PARALLEL PRIVATE (i,j,k,p) 
++        ! Sirocco K7: strided 16-lane row copy (phi_pk_*); the original loops below remain the fallback
++        INTEGER phi_pk_n, phi_pk_nr, phi_pk_ss, phi_pk_ds, phi_pk_ok
++        INTEGER, EXTERNAL :: phi_pk_pack
++        LOGICAL phi_pk_par
++        phi_pk_n  = ie-is+1
++        phi_pk_nr = je-js+1
++        phi_pk_ss = ime-ims+1
++        phi_pk_ds = ie-is+1
++        phi_pk_par = ( phi_pk_n*phi_pk_nr*(ke-ks+1) >= PHI_PK_PAR_MIN )
++!$OMP PARALLEL PRIVATE (i,j,k,p,phi_pk_ok) IF (phi_pk_par)
+ #ifndef _OPENMP
+         p = 1
+ #endif
+-!$OMP DO SCHEDULE(RUNTIME) 
++!$OMP DO SCHEDULE(STATIC) 
+         DO k = ks, ke
+ #ifdef _OPENMP
+         p = (k-ks)*(je-js+1)*(ie-is+1)+1
+ #endif
++          phi_pk_ok = 0
++          IF ( phi_pk_n > 0 .AND. phi_pk_nr > 0 ) THEN
++            phi_pk_ok = phi_pk_pack( inbuf(is,js,k), outbuf(p), phi_pk_n, phi_pk_nr, &
++     &                             phi_pk_ss, phi_pk_ds )
++            IF ( phi_pk_ok /= 0 ) p = p + phi_pk_n*phi_pk_nr
++          ENDIF
++          IF ( phi_pk_ok == 0 ) THEN
+           DO j = js, je
+             DO i = is, ie
+               outbuf(p) = inbuf(i,j,k)
+               p = p + 1
+             ENDDO
+           ENDDO
++          ENDIF
+         ENDDO
+-!$OMP END DO
++!$OMP END DO NOWAIT
+ !$OMP END PARALLEL
+         curs = (ie-is+1)*(je-js+1)*(ke-ks+1)
+         RETURN
+@@ -445,23 +826,40 @@
+         INTEGER js, je, ks, ke, is, ie, curs
+         ! Local
+         INTEGER i,j,k,p
+-!$OMP PARALLEL PRIVATE (i,j,k,p) 
++        ! Sirocco K7: strided 16-lane row copy (phi_pk_*); the original loops below remain the fallback
++        INTEGER phi_pk_n, phi_pk_nr, phi_pk_ss, phi_pk_ds, phi_pk_ok
++        INTEGER, EXTERNAL :: phi_pk_unpack
++        LOGICAL phi_pk_par
++        phi_pk_n  = ie-is+1
++        phi_pk_nr = je-js+1
++        phi_pk_ss = ime-ims+1
++        phi_pk_ds = ie-is+1
++        phi_pk_par = ( phi_pk_n*phi_pk_nr*(ke-ks+1) >= PHI_PK_PAR_MIN )
++!$OMP PARALLEL PRIVATE (i,j,k,p,phi_pk_ok) IF (phi_pk_par)
+ #ifndef _OPENMP
+         p = 1
+ #endif
+-!$OMP DO SCHEDULE(RUNTIME) 
++!$OMP DO SCHEDULE(STATIC) 
+         DO k = ks, ke
+ #ifdef _OPENMP
+         p = (k-ks)*(je-js+1)*(ie-is+1)+1
+ #endif
++          phi_pk_ok = 0
++          IF ( phi_pk_n > 0 .AND. phi_pk_nr > 0 ) THEN
++            phi_pk_ok = phi_pk_unpack( inbuf(p), outbuf(is,js,k), phi_pk_n, phi_pk_nr, &
++     &                             phi_pk_ds, phi_pk_ss )
++            IF ( phi_pk_ok /= 0 ) p = p + phi_pk_n*phi_pk_nr
++          ENDIF
++          IF ( phi_pk_ok == 0 ) THEN
+           DO j = js, je
+             DO i = is, ie
+               outbuf(i,j,k) = inbuf(p)
+               p = p + 1
+             ENDDO
+           ENDDO
++          ENDIF
+         ENDDO
+-!$OMP END DO
++!$OMP END DO NOWAIT
+ !$OMP END PARALLEL
+         curs = (ie-is+1)*(je-js+1)*(ke-ks+1)
+         RETURN
+diff -u a/external/RSL_LITE/makefile b/external/RSL_LITE/makefile
+--- a/external/RSL_LITE/makefile
++++ b/external/RSL_LITE/makefile
+@@ -7,6 +7,8 @@
+ AR      = ar
+ CFLAGS = $(PLUSFLAG)
+ CPPFLAGS =
++# Sirocco: c_code.c batches the halo pack of one exchange into a single OpenMP region
++RSL_C_OPENMP ?= -fopenmp
+ FFLAGS =
+ 
+ # These .F files are compiled in frame but leave behind auto-gen files here
+@@ -32,7 +34,7 @@
+ 			$(AR) cr librsl_lite.a $(OBJSL)
+ 
+ c_code.o:	        c_code.c
+-			$(CC) $(CFLAGS) -c c_code.c
++			$(CC) $(CFLAGS) $(RSL_C_OPENMP) -c c_code.c
+ 
+ period.o:	        period.c
+ 			$(CC) $(CFLAGS) -c period.c

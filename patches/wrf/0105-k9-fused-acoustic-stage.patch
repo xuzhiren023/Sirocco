@@ -1,0 +1,376 @@
+From: Sirocco
+Subject: [PATCH 0105] k9-fused-acoustic-stage
+
+SPDX-License-Identifier: Apache-2.0
+
+K9: fused advance_w + sumflux + calc_p_rho tile j-plane stage (acoustic2 kernel) in
+module_small_step_em, and the matching small-step calls in solve_em.
+
+---
+diff -u a/dyn_em/module_small_step_em.F b/dyn_em/module_small_step_em.F
+--- a/dyn_em/module_small_step_em.F
++++ b/dyn_em/module_small_step_em.F
+@@ -11,6 +11,12 @@
+    USE module_configure
+    USE module_model_constants
+ 
++! Sirocco K9 (stage 1): per-tile state "advance_w + sumflux + calc_p_rho of the rectangle phi_ws_rect(:,tile) were done by
++! advance_w_acoustic (the fused acoustic stage)"
++   INTEGER, PARAMETER :: PHI_WS_MAX = 4096
++   LOGICAL :: phi_ws_done(PHI_WS_MAX) = .FALSE.
++   INTEGER :: phi_ws_rect(4,PHI_WS_MAX)
++
+ CONTAINS
+ 
+ SUBROUTINE small_step_prep( u_1, u_2, v_1, v_2, w_1, w_2, &
+@@ -1634,6 +1640,308 @@
+ 
+ !---------------------------------------------------------------------
+ 
++! ----------------------------------------------------------------------------------------------------------------------------
++! Sirocco K9 (stage 1).  advance_w_acoustic has the arguments of advance_w followed by the extra operands of sumflux and
++! calc_p_rho and the tile index.  For the rectangle of the tile that no spec_bdyupdate / spec_bdyupdate_ph / zero_grad_bdy / staggered-edge
++! work touches (the whole tile for an interior tile), one call of phi_acoustic_wsp per j plane performs advance_w, the sumflux accumulation
++! and calc_p_rho; phi_ws_done / phi_ws_rect(:,tile) tell the wrappers sumflux_ws and calc_p_rho_ws to run the original routines on the
++! strips outside the rectangle only.  The strips (boundary lines of the domain) and every tile that fails the gate (phi_adv_z /= 1,
++! top_lid, polar filter, kernel declined) run the original routines, so results there are those of the upstream code.
++SUBROUTINE phi_ws_clear( slot )
++  IMPLICIT NONE
++  INTEGER, INTENT(IN) :: slot
++  IF ( slot .GE. 1 .AND. slot .LE. PHI_WS_MAX ) phi_ws_done(slot) = .FALSE.
++END SUBROUTINE phi_ws_clear
++
++LOGICAL FUNCTION phi_ws_tile_done( slot )
++  IMPLICIT NONE
++  INTEGER, INTENT(IN) :: slot
++  phi_ws_tile_done = .FALSE.
++  IF ( slot .GE. 1 .AND. slot .LE. PHI_WS_MAX ) phi_ws_tile_done = phi_ws_done(slot)
++END FUNCTION phi_ws_tile_done
++
++! the (at most four, disjoint) strips of the tile its:ite x jts:jte outside the rectangle of the tile: s(:,q) = i1, i2, j1, j2
++SUBROUTINE phi_ws_strips( slot, its, ite, jts, jte, n, s )
++  IMPLICIT NONE
++  INTEGER, INTENT(IN ) :: slot, its, ite, jts, jte
++  INTEGER, INTENT(OUT) :: n, s(4,4)
++  INTEGER :: ia, ib, ja, jb
++  ia = phi_ws_rect(1,slot) ; ib = phi_ws_rect(2,slot) ; ja = phi_ws_rect(3,slot) ; jb = phi_ws_rect(4,slot)
++  n = 0
++  s = 0
++  IF ( ia .GT. its ) THEN
++    n = n + 1 ; s(1,n) = its ; s(2,n) = ia-1 ; s(3,n) = jts ; s(4,n) = jte
++  ENDIF
++  IF ( ib .LT. ite ) THEN
++    n = n + 1 ; s(1,n) = ib+1 ; s(2,n) = ite ; s(3,n) = jts ; s(4,n) = jte
++  ENDIF
++  IF ( ja .GT. jts ) THEN
++    n = n + 1 ; s(1,n) = ia ; s(2,n) = ib ; s(3,n) = jts ; s(4,n) = ja-1
++  ENDIF
++  IF ( jb .LT. jte ) THEN
++    n = n + 1 ; s(1,n) = ia ; s(2,n) = ib ; s(3,n) = jb+1 ; s(4,n) = jte
++  ENDIF
++END SUBROUTINE phi_ws_strips
++
++SUBROUTINE advance_w_acoustic( w, rw_tend, ww, w_save, u, v,  &
++                      mu1, mut, muave, muts,      &
++                      c1h, c2h, c1f, c2f,         &
++                      c3h, c4h, c3f, c4f,         &
++                      t_2ave, t_2, t_1,           &
++                      ph, ph_1, phb, ph_tend,     &
++                      ht, c2a, cqw, alt, alb,     &
++                      a, alpha, gamma,            &
++                      rdx, rdy, dts, t0, epssm,   &
++                      dnw, fnm, fnp, rdnw, rdn,   &
++                      cf1, cf2, cf3, msftx, msfty,&
++                      config_flags, top_lid,      &
++                      u_lin, v_lin, ww_lin, muu, muv, msfuy, msfvx_inv, &
++                      ru_m, rv_m, ww_m, al, p, pm1, smdiv, &
++                      iteration, number_of_small_timesteps, tile_slot, &
++                      ids,ide, jds,jde, kds,kde,  &
++                      ims,ime, jms,jme, kms,kme,  &
++                      its,ite, jts,jte, kts,kte  )
++
++  IMPLICIT NONE
++
++  TYPE(grid_config_rec_type), INTENT(IN   ) :: config_flags
++  INTEGER,      INTENT(IN   )    :: ids,ide, jds,jde, kds,kde
++  INTEGER,      INTENT(IN   )    :: ims,ime, jms,jme, kms,kme
++  INTEGER,      INTENT(IN   )    :: its,ite, jts,jte, kts,kte
++  INTEGER,      INTENT(IN   )    :: iteration, number_of_small_timesteps, tile_slot
++  LOGICAL,      INTENT(IN   )    :: top_lid
++  REAL, DIMENSION( ims:ime , kms:kme , jms:jme ), INTENT(INOUT) :: t_2ave, w, ph, ru_m, rv_m, ww_m, al, p, pm1
++  REAL, DIMENSION( ims:ime , kms:kme , jms:jme ), INTENT(IN   ) :: rw_tend, ww, w_save, u, v, t_2, t_1, ph_1, phb, ph_tend, &
++                                                                   alpha, gamma, a, c2a, cqw, alb, alt, u_lin, v_lin, ww_lin
++  REAL, DIMENSION( ims:ime , jms:jme ), INTENT(IN   ) :: mu1, mut, muave, muts, ht, msftx, msfty, muu, muv, msfuy, msfvx_inv
++  REAL, DIMENSION( kms:kme ),  INTENT(IN   )  :: fnp, fnm, rdnw, rdn, dnw
++  REAL,   INTENT(IN   )  :: rdx, rdy, dts, cf1, cf2, cf3, t0, epssm, smdiv
++  REAL, DIMENSION( kms:kme ),INTENT(IN   ) :: c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f
++
++  INTEGER(KIND=8) :: phi_ptr(50)
++  INTEGER :: phi_shape(8), phi_ok, phi_zone, j, ia, ib, ja, jb, q, nstrip, strip(4,4)
++  REAL :: phi_par(16), phi_pi
++  LOGICAL :: phi_gate
++  INTEGER, EXTERNAL :: phi_acoustic_wsp
++
++  phi_ok = 0
++  phi_gate = tile_slot .GE. 1 .AND. tile_slot .LE. PHI_WS_MAX
++  IF ( phi_gate ) THEN
++    phi_gate = config_flags%phi_adv_z .EQ. 1 .AND. .NOT. top_lid .AND. .NOT. config_flags%periodic_x .AND. &
++               .NOT. config_flags%polar .AND. kts .EQ. 1 .AND. kms .EQ. 1 .AND. kte .EQ. kde .AND. &
++               kte-1 .GE. 3 .AND. kte-1 .LE. 62 .AND. ite .GE. its .AND. jte .GE. jts .AND. iteration .GE. 1
++  ENDIF
++  ia = its ; ib = ite ; ja = jts ; jb = jte
++  IF ( phi_gate ) THEN
++! rectangle of the tile that advance_w, sumflux, calc_p_rho and the boundary routines treat as plain interior points
++    IF ( config_flags%specified .OR. config_flags%nested ) THEN
++      phi_zone = MAX( config_flags%spec_zone, 1 )
++      ia = MAX( its, ids+phi_zone ) ; ib = MIN( ite, ide-1-phi_zone )
++      ja = MAX( jts, jds+phi_zone ) ; jb = MIN( jte, jde-1-phi_zone )
++    ELSE
++      ia = its ; ib = MIN( ite, ide-1 ) ; ja = jts ; jb = MIN( jte, jde-1 )
++    ENDIF
++    phi_gate = ib .GE. ia .AND. jb .GE. ja
++  ENDIF
++  IF ( phi_gate ) THEN
++    phi_pi = 4.*atan(1.)
++    phi_shape = (/ ib-ia+1, kte-1, ime-ims+1, 0, 0, 0, 0, 0 /)
++    IF ( iteration .EQ. 1 ) phi_shape(4) = 1
++    IF ( iteration .EQ. number_of_small_timesteps ) phi_shape(5) = 1
++    IF ( iteration .EQ. 0 ) phi_shape(6) = 1
++    IF ( config_flags%damp_opt .EQ. 3 ) phi_shape(7) = 1
++    phi_par = 0.
++    phi_par(1) = epssm
++    phi_par(2) = t0
++    phi_par(3) = dts
++    phi_par(4) = g
++    phi_par(5) = rdx
++    phi_par(6) = rdy
++    phi_par(7) = cf1
++    phi_par(8) = cf2
++    phi_par(9) = cf3
++    phi_par(10) = dts*config_flags%dampcoef
++    phi_par(11) = config_flags%zdamp
++    phi_par(12) = 0.5*phi_pi
++    phi_par(13) = smdiv
++    phi_par(14) = REAL(number_of_small_timesteps)
++    phi_ptr(43) = LOC(c1h(1))
++    phi_ptr(44) = LOC(c2h(1))
++    phi_ptr(45) = LOC(c1f(1))
++    phi_ptr(46) = LOC(c2f(1))
++    phi_ptr(47) = LOC(rdnw(1))
++    phi_ptr(48) = LOC(rdn(1))
++    phi_ptr(49) = LOC(fnm(1))
++    phi_ptr(50) = LOC(fnp(1))
++    DO j = ja, jb
++      phi_ptr(1)  = LOC(w(ia,1,j))
++      phi_ptr(2)  = LOC(rw_tend(ia,1,j))
++      phi_ptr(3)  = LOC(ww(ia,1,j))
++      phi_ptr(4)  = LOC(w_save(ia,1,j))
++      phi_ptr(5)  = LOC(t_2ave(ia,1,j))
++      phi_ptr(6)  = LOC(t_2(ia,1,j))
++      phi_ptr(7)  = LOC(t_1(ia,1,j))
++      phi_ptr(8)  = LOC(ph(ia,1,j))
++      phi_ptr(9)  = LOC(ph_1(ia,1,j))
++      phi_ptr(10) = LOC(phb(ia,1,j))
++      phi_ptr(11) = LOC(ph_tend(ia,1,j))
++      phi_ptr(12) = LOC(c2a(ia,1,j))
++      phi_ptr(13) = LOC(cqw(ia,1,j))
++      phi_ptr(14) = LOC(alt(ia,1,j))
++      phi_ptr(15) = LOC(a(ia,1,j))
++      phi_ptr(16) = LOC(alpha(ia,1,j))
++      phi_ptr(17) = LOC(gamma(ia,1,j))
++      phi_ptr(18) = LOC(u(ia,1,j))
++      phi_ptr(19) = LOC(v(ia,1,j))
++      phi_ptr(20) = LOC(u_lin(ia,1,j))
++      phi_ptr(21) = LOC(v_lin(ia,1,j))
++      phi_ptr(22) = LOC(ww_lin(ia,1,j))
++      phi_ptr(23) = LOC(ru_m(ia,1,j))
++      phi_ptr(24) = LOC(rv_m(ia,1,j))
++      phi_ptr(25) = LOC(ww_m(ia,1,j))
++      phi_ptr(26) = LOC(al(ia,1,j))
++      phi_ptr(27) = LOC(p(ia,1,j))
++      phi_ptr(28) = LOC(pm1(ia,1,j))
++      phi_ptr(29) = LOC(v(ia,1,j+1))
++      phi_ptr(30) = LOC(mut(ia,j))
++      phi_ptr(31) = LOC(muave(ia,j))
++      phi_ptr(32) = LOC(muts(ia,j))
++      phi_ptr(33) = LOC(mu1(ia,j))
++      phi_ptr(34) = LOC(msfty(ia,j))
++      phi_ptr(35) = LOC(msftx(ia,j))
++      phi_ptr(36) = LOC(ht(ia,j))
++      phi_ptr(37) = LOC(ht(ia,j+1))
++      phi_ptr(38) = LOC(ht(ia,j-1))
++      phi_ptr(39) = LOC(muu(ia,j))
++      phi_ptr(40) = LOC(muv(ia,j))
++      phi_ptr(41) = LOC(msfuy(ia,j))
++      phi_ptr(42) = LOC(msfvx_inv(ia,j))
++      phi_ok = phi_acoustic_wsp(phi_ptr, phi_shape, phi_par)
++      IF ( phi_ok .EQ. 0 ) EXIT
++    ENDDO
++  ENDIF
++  IF ( phi_ok .NE. 0 ) THEN
++    phi_ws_rect(1,tile_slot) = ia ; phi_ws_rect(2,tile_slot) = ib ; phi_ws_rect(3,tile_slot) = ja ; phi_ws_rect(4,tile_slot) = jb
++    phi_ws_done(tile_slot) = .TRUE.
++    CALL phi_ws_strips( tile_slot, its, ite, jts, jte, nstrip, strip )
++    DO q = 1, nstrip
++      CALL advance_w( w, rw_tend, ww, w_save, u, v,  &
++                      mu1, mut, muave, muts,      &
++                      c1h, c2h, c1f, c2f,         &
++                      c3h, c4h, c3f, c4f,         &
++                      t_2ave, t_2, t_1,           &
++                      ph, ph_1, phb, ph_tend,     &
++                      ht, c2a, cqw, alt, alb,     &
++                      a, alpha, gamma,            &
++                      rdx, rdy, dts, t0, epssm,   &
++                      dnw, fnm, fnp, rdnw, rdn,   &
++                      cf1, cf2, cf3, msftx, msfty,&
++                      config_flags, top_lid,      &
++                      ids,ide, jds,jde, kds,kde,  &
++                      ims,ime, jms,jme, kms,kme,  &
++                      strip(1,q), strip(2,q), strip(3,q), strip(4,q), kts,kte  )
++    ENDDO
++  ELSE
++    IF ( tile_slot .GE. 1 .AND. tile_slot .LE. PHI_WS_MAX ) phi_ws_done(tile_slot) = .FALSE.
++    CALL advance_w( w, rw_tend, ww, w_save, u, v,  &
++                    mu1, mut, muave, muts,      &
++                    c1h, c2h, c1f, c2f,         &
++                    c3h, c4h, c3f, c4f,         &
++                    t_2ave, t_2, t_1,           &
++                    ph, ph_1, phb, ph_tend,     &
++                    ht, c2a, cqw, alt, alb,     &
++                    a, alpha, gamma,            &
++                    rdx, rdy, dts, t0, epssm,   &
++                    dnw, fnm, fnp, rdnw, rdn,   &
++                    cf1, cf2, cf3, msftx, msfty,&
++                    config_flags, top_lid,      &
++                    ids,ide, jds,jde, kds,kde,  &
++                    ims,ime, jms,jme, kms,kme,  &
++                    its,ite, jts,jte, kts,kte  )
++  ENDIF
++
++END SUBROUTINE advance_w_acoustic
++
++! sumflux_ws: sumflux on the strips outside the rectangle already done by advance_w_acoustic (the whole tile when nothing was done)
++SUBROUTINE sumflux_ws ( slot, ru, rv, ww,                       &
++                     u_lin, v_lin, ww_lin,                   &
++                     muu, muv,                               &
++                     c1h, c2h, c1f, c2f,                     &
++                     c3h, c4h, c3f, c4f,                     &
++                     ru_m, rv_m, ww_m, epssm,                &
++                     msfux, msfuy, msfvx, msfvx_inv, msfvy,  &
++                     iteration , number_of_small_timesteps,  &
++                     ids,ide, jds,jde, kds,kde,              &
++                     ims,ime, jms,jme, kms,kme,              &
++                     its,ite, jts,jte, kts,kte              )
++  IMPLICIT NONE
++  INTEGER,      INTENT(IN   )    :: slot, number_of_small_timesteps, iteration
++  INTEGER,      INTENT(IN   )    :: ids,ide, jds,jde, kds,kde
++  INTEGER,      INTENT(IN   )    :: ims,ime, jms,jme, kms,kme
++  INTEGER,      INTENT(IN   )    :: its,ite, jts,jte, kts,kte
++  REAL, DIMENSION(ims:ime, kms:kme, jms:jme),  INTENT(IN   ) :: ru, rv, ww, u_lin, v_lin, ww_lin
++  REAL, DIMENSION(ims:ime, kms:kme, jms:jme) , INTENT(INOUT) :: ru_m, rv_m, ww_m
++  REAL, DIMENSION(ims:ime, jms:jme) , INTENT(IN   ) :: muu, muv, msfux, msfuy, msfvx, msfvy, msfvx_inv
++  REAL, DIMENSION( kms:kme ),INTENT(IN   ) :: c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f
++  REAL, INTENT(IN   )  ::  epssm
++  INTEGER :: q, nstrip, strip(4,4)
++  IF ( .NOT. phi_ws_tile_done( slot ) ) THEN
++    CALL sumflux ( ru, rv, ww, u_lin, v_lin, ww_lin, muu, muv, c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f, &
++                   ru_m, rv_m, ww_m, epssm, msfux, msfuy, msfvx, msfvx_inv, msfvy, iteration, number_of_small_timesteps, &
++                   ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte )
++  ELSE
++    CALL phi_ws_strips( slot, its, ite, jts, jte, nstrip, strip )
++    DO q = 1, nstrip
++      CALL sumflux ( ru, rv, ww, u_lin, v_lin, ww_lin, muu, muv, c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f, &
++                     ru_m, rv_m, ww_m, epssm, msfux, msfuy, msfvx, msfvx_inv, msfvy, iteration, number_of_small_timesteps, &
++                     ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, &
++                     strip(1,q), strip(2,q), strip(3,q), strip(4,q), kts, kte )
++    ENDDO
++  ENDIF
++END SUBROUTINE sumflux_ws
++
++! calc_p_rho_ws: calc_p_rho on the strips outside the rectangle already done by advance_w_acoustic (the whole tile when nothing was done)
++SUBROUTINE calc_p_rho_ws( slot, al, p, ph,                  &
++                       alt, t_2, t_1, c2a, pm1,      &
++                       mu, mut,                      &
++                       c1h, c2h, c1f, c2f,           &
++                       c3h, c4h, c3f, c4f,           &
++                       znu, t0,                      &
++                       rdnw, dnw, smdiv,             &
++                       non_hydrostatic, step,        &
++                       ids, ide, jds, jde, kds, kde, &
++                       ims, ime, jms, jme, kms, kme, &
++                       its,ite, jts,jte, kts,kte    )
++  IMPLICIT NONE
++  INTEGER,      INTENT(IN   )    :: slot
++  INTEGER,      INTENT(IN   )    :: ids,ide, jds,jde, kds,kde
++  INTEGER,      INTENT(IN   )    :: ims,ime, jms,jme, kms,kme
++  INTEGER,      INTENT(IN   )    :: its,ite, jts,jte, kts,kte
++  INTEGER,      INTENT(IN   )    :: step
++  REAL, DIMENSION(ims:ime, kms:kme, jms:jme),INTENT(  OUT) :: al, p
++  REAL, DIMENSION(ims:ime, kms:kme, jms:jme),INTENT(IN   ) :: alt, t_2, t_1, c2a
++  REAL, DIMENSION(ims:ime, kms:kme, jms:jme),INTENT(INOUT) :: ph, pm1
++  REAL, DIMENSION(ims:ime, jms:jme)         , INTENT(IN   ) :: mu, mut
++  REAL, DIMENSION(kms:kme)         , INTENT(IN   ) :: dnw, rdnw, znu
++  REAL,                                       INTENT(IN   ) :: t0, smdiv
++  REAL, DIMENSION( kms:kme ),INTENT(IN   ) :: c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f
++  LOGICAL, INTENT(IN   )  :: non_hydrostatic
++  INTEGER :: q, nstrip, strip(4,4)
++  IF ( .NOT. phi_ws_tile_done( slot ) ) THEN
++    CALL calc_p_rho( al, p, ph, alt, t_2, t_1, c2a, pm1, mu, mut, c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f, znu, t0, &
++                     rdnw, dnw, smdiv, non_hydrostatic, step, ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, &
++                     its, ite, jts, jte, kts, kte )
++  ELSE
++    CALL phi_ws_strips( slot, its, ite, jts, jte, nstrip, strip )
++    DO q = 1, nstrip
++      CALL calc_p_rho( al, p, ph, alt, t_2, t_1, c2a, pm1, mu, mut, c1h, c2h, c1f, c2f, c3h, c4h, c3f, c4f, znu, t0, &
++                       rdnw, dnw, smdiv, non_hydrostatic, step, ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, &
++                       strip(1,q), strip(2,q), strip(3,q), strip(4,q), kts, kte )
++    ENDDO
++  ENDIF
++END SUBROUTINE calc_p_rho_ws
++
++
+   SUBROUTINE init_module_small_step
+   END SUBROUTINE init_module_small_step
+ 
+diff -u a/dyn_em/solve_em.F b/dyn_em/solve_em.F
+--- a/dyn_em/solve_em.F
++++ b/dyn_em/solve_em.F
+@@ -1500,8 +1500,9 @@
+ 
+ 
+ BENCH_START(advance_w_tim)
++         CALL phi_ws_clear( ij )
+          IF ( config_flags%non_hydrostatic ) THEN
+-           CALL advance_w( grid%w_2, rw_tend, grid%ww, w_save,         &
++           CALL advance_w_acoustic( grid%w_2, rw_tend, grid%ww, w_save,         &
+                            grid%u_2, grid%v_2,                         &
+                            grid%mu_2, grid%mut, muave, grid%muts,      &
+                            grid%c1h, grid%c2h, grid%c1f, grid%c2f,     &
+@@ -1515,6 +1516,9 @@
+                            grid%rdn, grid%cf1, grid%cf2, grid%cf3,     &
+                            grid%msftx, grid%msfty,                     &
+                            config_flags,  config_flags%top_lid,        &
++                           grid%u_save, grid%v_save, ww1, grid%muu, grid%muv, grid%msfuy, grid%msfvx_inv, &
++                           grid%ru_m, grid%rv_m, grid%ww_m, grid%al, grid%p, pm1, grid%smdiv, &
++                           iteration, number_of_small_timesteps, ij,   &
+                            ids,ide, jds,jde, kds,kde,                  &
+                            ims,ime, jms,jme, kms,kme,                  &
+                            grid%i_start(ij), grid%i_end(ij),           &
+@@ -1568,7 +1572,7 @@
+        DO ij = 1 , grid%num_tiles
+ 
+ BENCH_START(sumflux_tim)
+-         CALL sumflux ( grid%u_2, grid%v_2, grid%ww,          &
++         CALL sumflux_ws ( ij, grid%u_2, grid%v_2, grid%ww,  &
+                         grid%u_save, grid%v_save, ww1,        &
+                         grid%muu, grid%muv,                   &
+                         grid%c1h, grid%c2h, grid%c1f, grid%c2f, &
+@@ -1625,7 +1629,7 @@
+          ENDIF
+ 
+ BENCH_START(cald_p_rho_tim)
+-         CALL calc_p_rho( grid%al, grid%p, grid%ph_2,                 &
++         CALL calc_p_rho_ws( ij, grid%al, grid%p, grid%ph_2,         &
+                           grid%alt, grid%t_2, grid%t_save, c2a, pm1,  &
+                           grid%mu_2, grid%muts,                       &
+                           grid%c1h, grid%c2h, grid%c1f, grid%c2f,     &

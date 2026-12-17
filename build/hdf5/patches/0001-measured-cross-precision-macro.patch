@@ -1,0 +1,17 @@
+--- a/m4/aclocal_fc.m4
++++ b/m4/aclocal_fc.m4
+@@ -437,6 +437,11 @@
+             FLT128_DIG=$(./conftest$EXEEXT 2>&1 | sed -n '2p')
+         ],[
+             AC_MSG_ERROR([C program fails to build or run!])
+-        ],[])
+-])
+-
++        ],[
++            AS_IF([test -z "$HDF5_KNC_LDBL_DIG" || test -z "$HDF5_KNC_FLT128_DIG"],
++                  [AC_MSG_ERROR([Cross precision requires measured KNC values])])
++            LDBL_DIG=$HDF5_KNC_LDBL_DIG
++            FLT128_DIG=$HDF5_KNC_FLT128_DIG
++        ])
++])
++

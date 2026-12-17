@@ -1,0 +1,234 @@
+From: Sirocco
+Subject: [PATCH 0101] k2-horizontal-diffusion-imci
+
+SPDX-License-Identifier: Apache-2.0
+
+K2: IMCI horizontal diffusion rows (hdiff-pf kernel) in horizontal_diffusion_s; cal_helicity
+uses a private updraft-helicity workspace (OpenMP race fix) and the rvort loop keeps to the
+domain-edge bounds.
+
+---
+diff -u a/dyn_em/module_diffusion_em.F b/dyn_em/module_diffusion_em.F
+--- a/dyn_em/module_diffusion_em.F
++++ b/dyn_em/module_diffusion_em.F
+@@ -3780,6 +3780,11 @@
+    REAL    :: mrdx, mrdy, rcoup
+    REAL    :: tmpzx, tmpzy, tmpzeta_z, rdzu, rdzv
+    INTEGER :: ktes1,ktes2
++   ! Sirocco K2: 16-lane IMCI rows for the H1/H2/tendency loops; scalar loops remain the fallback.
++   INTEGER(KIND=8) :: phi_hd_ptrs(12)
++   INTEGER :: phi_hd_shape(4), phi_hd_ok
++   INTEGER, EXTERNAL :: phi_hd_h1, phi_hd_h2, phi_hd_tend
++   REAL :: phi_hd_params(3)
+ !
+ ! End declarations.
+ !-----------------------------------------------------------------------
+@@ -3867,6 +3872,20 @@
+    ENDDO
+ 
+    DO j = j_start, j_end
++   phi_hd_ok = 0
++   IF ( i_end + 1 >= i_start .AND. ktf >= kts ) THEN
++      phi_hd_ptrs(1)=LOC(var(i_start,kts,j))
++      phi_hd_ptrs(2)=LOC(xkxavg(i_start,kts,j))
++      phi_hd_ptrs(3)=LOC(zx(i_start,kts,j))
++      phi_hd_ptrs(4)=LOC(rdzw(i_start,kts,j))
++      phi_hd_ptrs(5)=LOC(msfux(i_start,j))
++      phi_hd_ptrs(6)=LOC(H1avg(i_start,kts,j))
++      phi_hd_ptrs(7)=LOC(H1(i_start,kts,j))
++      phi_hd_shape = (/ i_end+1-i_start+1, ktf-kts+1, ime-ims+1, ite-its+3 /)
++      phi_hd_params(1) = rdx
++      phi_hd_ok = phi_hd_h1(phi_hd_ptrs, phi_hd_shape, phi_hd_params)
++   ENDIF
++   IF ( phi_hd_ok == 0 ) THEN
+    DO k = kts, ktf
+    DO i = i_start, i_end + 1
+ ! new
+@@ -3882,6 +3901,7 @@
+ !                     (H1avg(i,k+1,j)-H1avg(i,k,j))/dnw(k))
+    ENDDO
+    ENDDO
++   ENDIF
+    ENDDO
+ 
+ ! H2 = partial var over partial y
+@@ -3916,6 +3936,22 @@
+    ENDDO
+ 
+    DO j = j_start, j_end + 1
++   phi_hd_ok = 0
++   IF ( i_end >= i_start .AND. ktf >= kts ) THEN
++      phi_hd_ptrs(1)=LOC(var(i_start,kts,j))
++      phi_hd_ptrs(2)=LOC(var(i_start,kts,j-1))
++      phi_hd_ptrs(3)=LOC(xkxavg(i_start,kts,j))
++      phi_hd_ptrs(4)=LOC(zy(i_start,kts,j))
++      phi_hd_ptrs(5)=LOC(rdzw(i_start,kts,j))
++      phi_hd_ptrs(6)=LOC(rdzw(i_start,kts,j-1))
++      phi_hd_ptrs(7)=LOC(msfvy(i_start,j))
++      phi_hd_ptrs(8)=LOC(H2avg(i_start,kts,j))
++      phi_hd_ptrs(9)=LOC(H2(i_start,kts,j))
++      phi_hd_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+3 /)
++      phi_hd_params(1) = rdy
++      phi_hd_ok = phi_hd_h2(phi_hd_ptrs, phi_hd_shape, phi_hd_params)
++   ENDIF
++   IF ( phi_hd_ok == 0 ) THEN
+    DO k = kts, ktf
+    DO i = i_start, i_end
+ ! new
+@@ -3931,6 +3967,7 @@
+ !                     (H2avg(i ,k+1,j)-H2avg(i,k,j))/dnw(k))
+    ENDDO
+    ENDDO
++   ENDIF
+    ENDDO
+ 
+    DO j = j_start, j_end
+@@ -3969,6 +4006,25 @@
+    ENDDO
+ 
+    DO j = j_start, j_end
++   phi_hd_ok = 0
++   IF ( i_end >= i_start .AND. ktf >= kts ) THEN
++      phi_hd_ptrs(1)=LOC(tendency(i_start,kts,j))
++      phi_hd_ptrs(2)=LOC(rdzw(i_start,kts,j))
++      phi_hd_ptrs(3)=LOC(msftx(i_start,j))
++      phi_hd_ptrs(4)=LOC(msfty(i_start,j))
++      phi_hd_ptrs(5)=LOC(H1(i_start,kts,j))
++      phi_hd_ptrs(6)=LOC(H2(i_start,kts,j))
++      phi_hd_ptrs(7)=LOC(H2(i_start,kts,j+1))
++      phi_hd_ptrs(8)=LOC(zx_at_m(i_start,kts,j))
++      phi_hd_ptrs(9)=LOC(zy_at_m(i_start,kts,j))
++      phi_hd_ptrs(10)=LOC(H1avg(i_start,kts,j))
++      phi_hd_ptrs(11)=LOC(H2avg(i_start,kts,j))
++      phi_hd_ptrs(12)=LOC(dnw(kts))
++      phi_hd_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+3 /)
++      phi_hd_params = (/ g, rdx, rdy /)
++      phi_hd_ok = phi_hd_tend(phi_hd_ptrs, phi_hd_shape, phi_hd_params)
++   ENDIF
++   IF ( phi_hd_ok == 0 ) THEN
+    DO k = kts,ktf
+    DO i = i_start, i_end
+ 
+@@ -3983,6 +4039,7 @@
+            )
+    ENDDO
+    ENDDO
++   ENDIF
+    ENDDO
+ 
+    IF ( doing_tke ) THEN
+@@ -7190,6 +7247,8 @@
+     :: zl, zu, uh_smth
+ 
+     REAL, DIMENSION( its-3:ite+2, jts-3:jte+2 )  :: mm
++    ! Sirocco: private expanded tile; shared UH is published only on owned cells.
++    REAL, DIMENSION( its-3:ite+2, jts-3:jte+2 ) :: uh_local
+ 
+     REAL, DIMENSION( its-3:ite+2, kts:kte, jts-3:jte+2 )  &
+     :: tmp1, hat, hatavg
+@@ -7413,7 +7472,12 @@
+ !-----------------------------------------------------------------------
+ ! Update the boundary for the vorticity.
+ 
+-     IF ( .NOT. config_flags%periodic_x .AND. i_start .EQ. ids+1 ) THEN
++! Sirocco tile-safety fix: the domain-edge copies write rvort(ide,...) / rvort(:,:,jde) whenever
++! i_end == ide-1 / j_end == jde-1, which includes ide == ite+3 / jde == jte+3, one past the local
++! array bound (its-3:ite+2, jts-3:jte+2). That heap write corrupted malloc metadata and crashed free()
++! at exit for tiles ending three cells inside the domain (numtiles_y >= 6). The edge cells are never read
++! inside this call (loops run i_start..i_end, j_start..j_end), so bounding the copies changes no result.
++     IF ( .NOT. config_flags%periodic_x .AND. i_start .EQ. ids+1 .AND. ids .GE. its-3 ) THEN
+        DO j = jts, jte
+        DO k = kts, kte
+          rvort(ids,k,j) = rvort(ids+1,k,j)
+@@ -7421,7 +7485,7 @@
+        END DO
+      END IF
+ 
+-     IF ( .NOT. config_flags%periodic_y .AND. j_start .EQ. jds+1) THEN
++     IF ( .NOT. config_flags%periodic_y .AND. j_start .EQ. jds+1 .AND. jds .GE. jts-3 ) THEN
+        DO k = kts, kte
+        DO i = its, ite
+          rvort(i,k,jds) = rvort(i,k,jds+1)
+@@ -7429,7 +7493,7 @@
+        END DO
+      END IF
+ 
+-     IF ( .NOT. config_flags%periodic_x .AND. i_end .EQ. ide-1) THEN
++     IF ( .NOT. config_flags%periodic_x .AND. i_end .EQ. ide-1 .AND. ide .LE. ite+2 ) THEN
+        DO j = jts, jte
+        DO k = kts, kte
+          rvort(ide,k,j) = rvort(ide-1,k,j)
+@@ -7437,7 +7501,7 @@
+        END DO
+      END IF
+ 
+-     IF ( .NOT. config_flags%periodic_y .AND. j_end .EQ. jde-1) THEN
++     IF ( .NOT. config_flags%periodic_y .AND. j_end .EQ. jde-1 .AND. jde .LE. jte+2 ) THEN
+        DO k = kts, kte
+        DO i = its, ite
+          rvort(i,k,jde) = rvort(i,k,jde-1)
+@@ -7474,7 +7538,7 @@
+     DO j = j_start, j_end
+     DO i = i_start, i_end
+       use_column(i,j) = .true.
+-      uh(i,j) = 0.
++      uh_local(i,j) = 0.
+     END DO
+     END DO
+ 
+@@ -7498,12 +7562,12 @@
+ 
+       IF ( zl .GE. 2000. .AND. zu .LE. 5000. ) THEN
+         IF ( wavg(i,k,j) .GT. 0. .AND. wavg(i,k+1,j) .GT. 0. ) THEN
+-          uh(i,j) = uh(i,j) + ( ( wavg(i,k,j) * rvort(i,k,j) + &
++          uh_local(i,j) = uh_local(i,j) + ( ( wavg(i,k,j) * rvort(i,k,j) + &
+                     wavg(i,k+1,j) * rvort(i,k+1,j) ) * 0.5 ) &
+                     * ( zu - zl )
+         ELSE
+           use_column(i,j) = .false.
+-          uh(i,j) = 0.
++          uh_local(i,j) = 0.
+         ENDIF
+       ENDIF
+     END DO
+@@ -7512,13 +7576,35 @@
+ 
+ ! Apply a smoother
+ 
++! The source smoother also reads the physical low-edge UH halo, which this
++! routine does not calculate. Preserve that incoming boundary state explicitly.
++! These physical edge cells are outside every tile call's computed write range.
++    IF (i_start == ids+1 .AND. ids >= its-3 .AND. ids <= ite+2) THEN
++      DO j = MAX(jts-1,j_start-1), MIN(jte+1,j_end)
++        uh_local(ids,j) = uh(ids,j)
++      END DO
++    ENDIF
++    IF (j_start == jds+1 .AND. jds >= jts-3 .AND. jds <= jte+2) THEN
++      DO i = MAX(its-1,i_start-1), MIN(ite+1,i_end)
++        uh_local(i,jds) = uh(i,jds)
++      END DO
++    ENDIF
++
++! Publish only the intersection of this call's owned tile and computed support.
++! Neighbor expanded-tile values remain private and cannot race another call.
++    DO j = MAX(jts,j_start), MIN(jte,j_end)
++    DO i = MAX(its,i_start), MIN(ite,i_end)
++      uh(i,j) = uh_local(i,j)
++    END DO
++    END DO
++
+     DO j = MAX(jds+1,jts),MIN(jde-2,jte)
+     DO i = MAX(ids+1,its),MIN(ide-2,ite)
+-      uh_smth = 0.25   *   uh(i  ,j  ) + &
+-                0.125  * ( uh(i+1,j  ) + uh(i-1,j  ) + &
+-                           uh(i  ,j+1) + uh(i  ,j-1) ) + &
+-                0.0625 * ( uh(i+1,j+1) + uh(i+1,j-1) + &
+-                           uh(i-1,j+1) + uh(i-1,j-1) )
++      uh_smth = 0.25   *   uh_local(i  ,j  ) + &
++                0.125  * ( uh_local(i+1,j  ) + uh_local(i-1,j  ) + &
++                           uh_local(i  ,j+1) + uh_local(i  ,j-1) ) + &
++                0.0625 * ( uh_local(i+1,j+1) + uh_local(i+1,j-1) + &
++                           uh_local(i-1,j+1) + uh_local(i-1,j-1) )
+ 
+       IF ( use_column(i,j) ) THEN
+         IF ( uh_smth .GT. up_heli_max(i,j) ) THEN

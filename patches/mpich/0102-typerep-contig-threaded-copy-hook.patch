@@ -1,0 +1,46 @@
+SPDX-License-Identifier: Apache-2.0
+
+Sirocco MPICH 3.4.3 patch 0102: threaded copy hook in the dataloop typerep
+contiguous pack/unpack.
+
+The two contiguous MPIR_Memcpy calls of MPIR_Typerep_pack/MPIR_Typerep_unpack
+call phi_threaded_copy(dst, src, n, unpack) instead.  That function is NOT part
+of MPICH: it is provided by a separate object on the application link line,
+which copies with the OpenMP team above a size threshold and otherwise calls
+memcpy() exactly as before.  A program that links this libmpi.a must provide
+it.  Member expected to change in libmpi.a:
+lib_libmpi_la-typerep_dataloop_pack.o (MPIR_Typerep_copy changes only in
+__LINE__ immediates).
+Apply in the mpich-3.4.3 source root with: patch -p1
+
+--- a/src/mpi/datatype/typerep/src/typerep_dataloop_pack.c
++++ b/src/mpi/datatype/typerep/src/typerep_dataloop_pack.c
+@@ -6,6 +6,10 @@
+ #include "mpiimpl.h"
+ #include <dataloop.h>
+ 
++/* Sirocco: large contiguous message chunks go through phi_threaded_copy (a separate link-line object), which copies with the OpenMP team above a
++   size threshold and otherwise calls memcpy exactly as MPIR_Memcpy did.  Only the contiguous pack/unpack memcpy below changed. */
++extern void phi_threaded_copy(void *dst, const void *src, size_t n, int unpack);
++
+ int MPIR_Typerep_copy(void *outbuf, const void *inbuf, MPI_Aint num_bytes)
+ {
+     MPIR_FUNC_VERBOSE_STATE_DECL(MPID_STATE_MPIR_TYPEREP_COPY);
+@@ -56,7 +60,7 @@
+ 
+     /* Handle contig case quickly */
+     if (contig) {
+-        MPIR_Memcpy(outbuf, (char *) inbuf + dt_true_lb + inoffset, data_sz);
++        phi_threaded_copy(outbuf, (char *) inbuf + dt_true_lb + inoffset, (size_t) data_sz, 0);
+         *actual_pack_bytes = data_sz;
+     } else {
+         segp = MPIR_Segment_alloc(inbuf, incount, datatype);
+@@ -114,7 +118,7 @@
+ 
+     /* Handle contig case quickly */
+     if (contig) {
+-        MPIR_Memcpy((char *) outbuf + dt_true_lb + outoffset, inbuf, data_sz);
++        phi_threaded_copy((char *) outbuf + dt_true_lb + outoffset, inbuf, (size_t) data_sz, 1);
+         *actual_unpack_bytes = data_sz;
+     } else {
+         segp = MPIR_Segment_alloc(outbuf, outcount, datatype);

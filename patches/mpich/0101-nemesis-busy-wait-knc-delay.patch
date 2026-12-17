@@ -1,0 +1,38 @@
+SPDX-License-Identifier: Apache-2.0
+
+Sirocco MPICH 3.4.3 patch 0101: KNC DELAY hint in the nemesis busy-wait.
+
+MPIU_Busy_wait() (ch3:nemesis progress polling) issues the KNC "delay 128"
+instruction on every idle poll when compiled for k1om (__k1om__), so the
+polling thread yields issue slots to its sibling hardware thread on the
+in-order core.  Non-k1om builds are unchanged.  Members expected to change in
+libmpi.a: lib_libmpi_la-ch3_progress.o, lib_libmpi_la-mpid_nem_lmt_shm.o.
+Apply in the mpich-3.4.3 source root with: patch -p1
+
+--- a/src/mpid/ch3/channels/nemesis/include/mpid_nem_inline.h
++++ b/src/mpid/ch3/channels/nemesis/include/mpid_nem_inline.h
+@@ -69,7 +69,24 @@
+ /* MT: Updating the static int poll_count variable isn't thread safe and will
+    need to be changed for fine-grained multithreading.  A possible alternative
+    is to make it a global thread-local variable. */
++/* Sirocco: on KNC (k1om) every progress-poll iteration that found nothing
++   first issues the DELAY hint (Intel Xeon Phi Coprocessor Instruction Set
++   Architecture Reference Manual 327364-001, Appendix A, DELAY r32: the core
++   does not fetch or issue instructions for this hardware thread for that
++   many cycles), so the polling master thread leaves the in-order core's
++   issue slots to its sibling.  128 cycles, count in a register operand.
++   This build's MPL_sched_yield() is empty (MPL_USE_NOTHING_FOR_YIELD in
++   mplconfig.h), so the counting logic below never yields; it is kept
++   unchanged.  */
++#ifdef __k1om__
++# define MPIU_KNC_POLL_DELAY_CYCLES 128u
++# define MPIU_Knc_poll_delay() \
++    __asm__ __volatile__ ("delay %0" : : "r" (MPIU_KNC_POLL_DELAY_CYCLES) : "memory")
++#else
++# define MPIU_Knc_poll_delay() do {} while (0)
++#endif
+ #define MPIU_Busy_wait() do {                                   \
++        MPIU_Knc_poll_delay();                                  \
+         if (MPIR_CVAR_POLLS_BEFORE_YIELD) {                    \
+             static int poll_count_ = 0;                         \
+             if (poll_count_ >= MPIR_CVAR_POLLS_BEFORE_YIELD) { \

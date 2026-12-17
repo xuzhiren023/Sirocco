@@ -1,0 +1,49 @@
+From: Sirocco
+Subject: [PATCH 0006] build-arch-k1om-hybrid
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: turn the k1om entry into the dm+sm (MPI + OpenMP) hybrid entry: mpif90/mpicc wrappers,
+the k1om OpenMP runtime on the library and module paths, --strip-debug.
+
+---
+--- a/arch/configure.defaults
++++ b/arch/configure.defaults
+@@ -771,7 +771,7 @@
+ 
+ 
+ ###########################################################
+-#ARCH    Linux k1om, GNU KNC scalar baseline #serial
++#ARCH    Linux k1om, GNU KNC hybrid baseline #dm+sm
+ #
+ DESCRIPTION     =       GNU ($SFC/$SCC)
+ DMPARALLEL      =       # 1
+@@ -781,8 +781,8 @@
+ SFC             =       k1om-mpss-linux-gfortran -mknc
+ SCC             =       k1om-mpss-linux-gcc -mknc
+ CCOMP           =       k1om-mpss-linux-gcc -mknc
+-DM_FC           =       mpif90 -f90=$(SFC)
+-DM_CC           =       mpicc -cc=$(SCC)
++DM_FC           =       mpif90
++DM_CC           =       mpicc
+ FC              =       CONFIGURE_FC
+ CC              =       CONFIGURE_CC
+ LD              =       $(FC)
+@@ -792,7 +792,7 @@
+ # to validate WRF correctness on aarch64 against x86_64; compile with x86 this alternate ARCH_LOCAL option; able to achieve identical output model on ubuntu 18.04 with gcc 10.2 (on graviton and intel processors)
+ # ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM -DAARCH64_X86_CORRECTNESS_FIX
+ CFLAGS_LOCAL    =       -w -O1 -fno-tree-vectorize -c  # -DRSL0_ONLY
+-LDFLAGS_LOCAL   =       -static-libgfortran -static-libgcc
++LDFLAGS_LOCAL   =       -L$(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib64 -static-libgfortran -static-libgcc -Wl,--strip-debug
+ CPLUSPLUSLIB    =       
+ ESMF_LDFLAG     =       $(CPLUSPLUSLIB)
+ FCOPTIM         =       -O1 -fno-tree-vectorize
+@@ -805,7 +805,7 @@
+ FCCOMPAT        =       
+ BYTESWAPIO      =       -fconvert=big-endian -frecord-marker=4
+ FCBASEOPTS_NO_G =       -w $(FORMAT_FREE) $(BYTESWAPIO) $(FCCOMPAT)
+-FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG)
++FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG) -I$(WRF_SRC_ROOT_DIR)/../parallel-runtime/lib/gcc/k1om-mpss-linux/5.1.1/finclude
+ MODULE_SRCH_FLAG =     
+ TRADFLAG        =      CONFIGURE_TRADFLAG
+ CPP             =      /lib/cpp CONFIGURE_CPPFLAGS

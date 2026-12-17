@@ -1,0 +1,22 @@
+From: Sirocco
+Subject: [PATCH 0007] build-hailcast-tile-scratch
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: hailcast diagnostics use tile-sized private scratch arrays instead of one memory-patch
+sized allocation per OpenMP worker.
+
+---
+--- a/phys/module_diag_hailcast.F
++++ b/phys/module_diag_hailcast.F
+@@ -62,7 +62,9 @@
+     CHARACTER*256 :: timestr 
+     INTEGER :: i,j,k,nz
+     INTEGER :: i_start, i_end, j_start, j_end
+-    REAL, DIMENSION( ims:ime, kms:kme, jms:jme ) ::      qr  &
++    ! These seven private fields are populated and consumed only on this tile.
++    ! Avoid a whole MPI patch allocation for every OpenMP worker.
++    REAL, DIMENSION( its:ite, kms:kme, jts:jte ) ::      qr  &
+                                               ,          qs  &
+                                               ,          qg  &
+                                               ,          qv  &

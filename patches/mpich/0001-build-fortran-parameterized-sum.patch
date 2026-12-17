@@ -1,0 +1,57 @@
+From: Sirocco
+Subject: [PATCH 0001] build-fortran-parameterized-sum
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: MPI_SUM accepts the parameterized Fortran numeric types (MPI-3.1 17.2.5) through their
+one-element contiguous representation; arbitrary derived types are still rejected.
+
+---
+--- a/src/mpi/coll/op/opsum.c
++++ b/src/mpi/coll/op/opsum.c
+@@ -12,11 +12,35 @@
+  */
+ #define MPIR_LSUM(a,b) ((a)+(b))
+ 
++/* MPI-3.1 17.2.5: parameterized Fortran numeric types are predefined
++ * reduction operands. Resolve only their one-element contiguous representation;
++ * arbitrary user-derived datatypes must still be rejected. */
++static MPI_Datatype f90_param_sum_builtin(MPI_Datatype type)
++{
++    if (!HANDLE_IS_BUILTIN(type)) {
++        MPIR_Datatype *dtp = NULL;
++        MPIR_Datatype_get_ptr(type, dtp);
++        if (dtp && dtp->contents && dtp->is_committed && dtp->is_contig &&
++            dtp->n_builtin_elements == 1 && dtp->lb == 0 && dtp->extent == dtp->size &&
++            (dtp->contents->combiner == MPI_COMBINER_F90_INTEGER ||
++             dtp->contents->combiner == MPI_COMBINER_F90_REAL)) {
++            MPI_Datatype basic;
++            MPI_Aint basic_size;
++            MPIR_Datatype_get_basic_type(type, basic);
++            if (HANDLE_IS_BUILTIN(basic)) {
++                MPIR_Datatype_get_size_macro(basic, basic_size);
++                if (basic_size == dtp->size) return basic;
++            }
++        }
++    }
++    return type;
++}
++
+ void MPIR_SUM(void *invec, void *inoutvec, int *Len, MPI_Datatype * type)
+ {
+     int i, len = *Len;
+ 
+-    switch (*type) {
++    switch (f90_param_sum_builtin(*type)) {
+ #undef MPIR_OP_TYPE_MACRO
+ #define MPIR_OP_TYPE_MACRO(mpi_type_, c_type_, type_name_) MPIR_OP_TYPE_REDUCE_CASE(mpi_type_, c_type_, MPIR_LSUM)
+             /* no semicolons by necessity */
+@@ -58,7 +82,7 @@
+ 
+ int MPIR_SUM_check_dtype(MPI_Datatype type)
+ {
+-    switch (type) {
++    switch (f90_param_sum_builtin(type)) {
+ #undef MPIR_OP_TYPE_MACRO
+ #define MPIR_OP_TYPE_MACRO(mpi_type_, c_type_, type_name_) case (mpi_type_):
+             MPIR_OP_TYPE_GROUP(C_INTEGER)

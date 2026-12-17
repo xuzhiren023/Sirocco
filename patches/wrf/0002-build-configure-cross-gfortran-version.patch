@@ -1,0 +1,120 @@
+From: Sirocco
+Subject: [PATCH 0002] build-configure-cross-gfortran-version
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: configure asks the selected (cross) gfortran for its version instead of running a test
+program, which cannot execute on the build host.
+
+---
+--- a/configure
++++ b/configure
+@@ -697,23 +697,17 @@
+ 
+   foo=foo_$$
+ 
+-  grep '^SFC' configure.wrf | grep -i 'gfortran' > /dev/null
+-  if [ $? ]
+-  then
+-
+-    cat > ${foo}.F << EOF
+-      PROGRAM GFORTRAN_VERSION_CHECK
+-        IF (__GNUC__ .GT. 9) CALL EXIT(1)
+-      END PROGRAM
+-EOF
+-
+-    gfortran -o ${foo} ${foo}.F > /dev/null 2>&1 && ./${foo}
+-    if [ $? -eq 1 ]
+-    then
++  # Query the selected compiler, including a cross compiler, without executing
++  # a target binary or accidentally inspecting the host gfortran installation.
++  if grep '^SFC' configure.wrf | grep -qi 'gfortran' ; then
++    gfortran_major=`$SFC -dumpversion | cut -d. -f1`
++    case "$gfortran_major" in
++      ''|*[!0-9]*) echo "Cannot determine selected GNU Fortran version"; exit 1 ;;
++    esac
++    if [ "$gfortran_major" -gt 9 ] ; then
+       sed '/^FCCOMPAT/ s/$/ -fallow-argument-mismatch -fallow-invalid-boz/' configure.wrf > configure.wrf.edit
+       mv configure.wrf.edit configure.wrf
+     fi
+-    rm ${foo} ${foo}.F 2> /dev/null
+   fi
+ 
+ cat > ${foo}.c <<EOF
+@@ -761,21 +755,21 @@
+     echo
+ 
+     ar p $NETCDF_C/lib/libnetcdf.a `ar t $NETCDF_C/lib/libnetcdf.a | grep -E '\.o' | head -n 1 | sed 's/://'` > ${foo}.o
+-    netcdf_arch="`file ${foo}.o | grep -o -E '[0-9]{2}-bit|i386'`"
++    netcdf_arch="`file ${foo}.o | grep -o -E '[0-9]{2}-bit|i386|x86-64' | sed 's/x86-64/64-bit/'`"
+     rm ${foo}.o
+ 
+     $SFC -o ${foo} ${foo}.f > /dev/null 2>&1
+-    SFC_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386'`"
++    SFC_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386|x86-64' | sed 's/x86-64/64-bit/'`"
+     rm ${foo} ${foo}.o 2> /dev/null
+ 
+     $SCC -o ${foo} ${foo}.c > /dev/null 2>&1
+-    SCC_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386'`"
++    SCC_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386|x86-64' | sed 's/x86-64/64-bit/'`"
+     CCOMP_arch=$SCC_arch
+     rm ${foo} ${foo}.o 2> /dev/null
+ 
+     if [ "$SCC" != "$CCOMP" ]; then
+       $CCOMP -o ${foo} ${foo}.c > /dev/null 2>&1
+-      CCOMP_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386'`"
++      CCOMP_arch="`file ${foo} | grep -o -E '[0-9]{2}-bit|i386|x86-64' | sed 's/x86-64/64-bit/'`"
+       rm ${foo} ${foo}.o 2> /dev/null
+     fi
+ 
+@@ -784,7 +778,7 @@
+       echo "  Please check your compiler"
+       echo
+       rm -f ${foo} ${foo}.[cfo] 2> /dev/null
+-      exit
++      exit 1
+     else
+       cp configure.wrf configure.wrf.edit
+     fi
+@@ -1029,25 +1023,23 @@
+   echo "*****************************************************************************"
+ fi
+ 
+-# testing for location of rpc/types.h file, used in landuse
+-make rpc_test > tools/rpc_test.log 2>&1
+-rm -f tools/rpc_test.log
+-
+-if [ -f tools/rpc_test.exe ] ; then
+-  rpc_type=`tools/rpc_test.exe`
+-  if [ $rpc_type = "rpc" ]; then
+-    sed -e '/^CFLAGS_LOCAL/s/#/-DRPC_TYPES=1 &/' configure.wrf > configure.wrf.edit
+-  else
+-    sed -e '/^CFLAGS_LOCAL/s/#/-DRPC_TYPES=2 &/' configure.wrf > configure.wrf.edit
+-  fi
++# Test the target header, without running an incompatible cross executable.
++rpc_type=""
++if [ "${WRF_CROSS_COMPILE:-0}" = 1 ] ; then
++  make rpc_type_cross > tools/rpc_test.log 2>&1
++  if [ -f tools/rpc_type.cross ] ; then rpc_type=`cat tools/rpc_type.cross`; fi
++else
++  make rpc_test > tools/rpc_test.log 2>&1
++  if [ -f tools/rpc_test.exe ] ; then rpc_type=`tools/rpc_test.exe`; fi
++fi
++if [ "$rpc_type" = "rpc" ] ; then
++  sed -e '/^CFLAGS_LOCAL/s/#/-DRPC_TYPES=1 &/' configure.wrf > configure.wrf.edit
+   mv configure.wrf.edit configure.wrf
+-else
+-  echo "************************** W A R N I N G ************************************"
+-  echo " "
+-  echo "The moving nest option is not available due to missing rpc/types.h file."
+-  echo "Copy landread.c.dist to landread.c in share directory to bypass compile error."
+-  echo " "
+-  echo "*****************************************************************************"
++elif [ "$rpc_type" = "tirpc" ] ; then
++  sed -e '/^CFLAGS_LOCAL/s/#/-DRPC_TYPES=2 &/' configure.wrf > configure.wrf.edit
++  mv configure.wrf.edit configure.wrf
++else
++  echo "WARNING: target rpc/types.h unavailable; moving-nest terrain support cannot be selected."
+ fi
+ 
+ # testing for netcdf4 IO features

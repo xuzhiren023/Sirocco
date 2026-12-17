@@ -1,0 +1,29 @@
+diff --git a/gcc/lra-constraints.c b/gcc/lra-constraints.c
+--- a/gcc/lra-constraints.c
++++ b/gcc/lra-constraints.c
+@@ -3446,5 +3446,14 @@ curr_insn_transform (bool check_only_p)
+       }
+ 
++  /* A secondary move can replace and delete CURR_INSN.  Do this before
++     process_address accumulates reloads in BEFORE/AFTER; returning after
++     that point drops those reloads and leaves an uninitialized address
++     pseudo in the replacement store.  The new instructions are queued
++     by lra_process_new_insns and get their own address processing.  */
++  if (! check_only_p && curr_insn_set != NULL_RTX
++      && check_and_process_move (&change_p, &sec_mem_p))
++    return change_p;
++
+   /* Reload address registers and displacements.  We do it before
+      finding an alternative because of memory constraints.  */
+   before = after = NULL;
+@@ -3464,10 +3473,6 @@ curr_insn_transform (bool check_only_p)
+        we chose previously may no longer be valid.  */
+     lra_set_used_insn_alternative (curr_insn, -1);
+ 
+-  if (! check_only_p && curr_insn_set != NULL_RTX
+-      && check_and_process_move (&change_p, &sec_mem_p))
+-    return change_p;
+-
+  try_swapped:
+ 
+   reused_alternative_num = check_only_p ? -1 : curr_id->used_insn_alternative;

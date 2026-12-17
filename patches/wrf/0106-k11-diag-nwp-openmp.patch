@@ -1,0 +1,420 @@
+From: Sirocco
+Subject: [PATCH 0106] k11-diag-nwp-openmp
+
+SPDX-License-Identifier: Apache-2.0
+
+K11: OpenMP DEFAULT(NONE) parallel loops in module_diag_nwp.
+
+---
+diff -u a/phys/module_diag_nwp.F b/phys/module_diag_nwp.F
+--- a/phys/module_diag_nwp.F
++++ b/phys/module_diag_nwp.F
+@@ -209,6 +209,7 @@
+       DOUBLE PRECISION:: lamr, N0min
+       REAL:: mvd_r, xslw1, ygra1, zans1
+       INTEGER:: ng, n, k_0
++      LOGICAL:: have_qvolg
+ 
+     REAL                                       :: time_from_output
+     INTEGER                                    :: max_time_step
+@@ -257,8 +258,9 @@
+      WRITE(outstring,*) 'NSSL Diagnostics: Resetting max arrays for domain with dt = ', dt
+      CALL wrf_debug ( 10,TRIM(outstring) )
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,wspd10max,up_heli_max,w_up_max,w_dn_max,w_mean,grpl_max,refd_max,hail_maxk1,hail_max2d) &
++  !$OMP PRIVATE(ij,i,j)  ! loop: reset
+      DO ij = 1 , num_tiles
+        DO j=j_start(ij),j_end(ij)
+        DO i=i_start(ij),i_end(ij)
+@@ -274,12 +276,13 @@
+        ENDDO
+        ENDDO
+      ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+      reset_arrays = .FALSE.
+    ENDIF
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,w_colmean,numcolpts,grpl_colint) &
++  !$OMP PRIVATE(ij,i,j)  ! loop: init
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO i=i_start(ij),i_end(ij)
+@@ -292,10 +295,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,p8w,w,znw,w_up_max,w_dn_max,w_colmean,numcolpts) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: wmax
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme
+@@ -322,10 +326,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,ph,phb,g,qg_curr,rho,grpl_colint) &
++  !$OMP PRIVATE(ij,i,j,k,depth)  ! loop: colint
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -340,10 +345,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,u10,v10,wspd10max,w_mean,w_colmean,numcolpts,itimestep,idump,grpl_colint,grpl_max,refl_10cm,refd_max) &
++  !$OMP PRIVATE(ij,i,j,wind_vel)  ! loop: wspd
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO i=i_start(ij),i_end(ij)
+@@ -377,7 +383,7 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+ !+---+-----------------------------------------------------------------+ 
+ !+---+-----------------------------------------------------------------+ 
+@@ -396,8 +402,9 @@
+    IF (PRESENT(qh_curr)) THEN
+    WRITE(outstring,*) 'GT-Debug, this mp scheme, ', mphysics_opt, ' has hail mixing ratio'
+    CALL wrf_debug (150, TRIM(outstring))
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,qh_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tqg_qh
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -407,10 +414,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ELSE
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,qg_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tqg_qg
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -420,14 +428,15 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ENDIF
+ 
+    IF (PRESENT(nh_curr)) THEN
+    WRITE(outstring,*) 'GT-Debug, this mp scheme, ', mphysics_opt, ' has hail number concentration'
+    CALL wrf_debug (150, TRIM(outstring))
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_ng,nh_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tng_nh
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -437,11 +446,12 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ELSEIF (PRESENT(ng_curr)) THEN
+    WRITE(outstring,*) 'GT-Debug, this mp scheme, ', mphysics_opt, ' has graupel number concentration'
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_ng,ng_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tng_ng
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -451,10 +461,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ELSE
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_ng) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tng_c
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -464,14 +475,15 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ENDIF
+ 
+    IF (PRESENT(qvolg_curr)) THEN
+    WRITE(outstring,*) 'GT-Debug, this mp scheme, ', mphysics_opt, ' has graupel volume mixing ratio'
+    CALL wrf_debug (150, TRIM(outstring))
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qb,temp_qg,qvolg_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tqb_vol
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -482,10 +494,11 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ELSE
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qb,temp_qg,idx_bg,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: tqb_idx
+    DO ij = 1 , num_tiles
+      DO j=j_start(ij),j_end(ij)
+      DO k=kms,kme-1
+@@ -496,7 +509,7 @@
+      ENDDO
+      ENDDO
+    ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+    ENDIF
+ 
+ 
+@@ -531,8 +544,9 @@
+        xrho_g = 917.
+        xam_g = 3.1415926536/6.0*xrho_g
+        N0exp = 4.e4
+-!      !$OMP PARALLEL DO   &
+-!      !$OMP PRIVATE ( ij )
++      !$OMP PARALLEL DO DEFAULT(NONE) &
++      !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,N0exp,xam_g,cgg,cge) &
++      !$OMP PRIVATE(ij,i,j,k,lam_exp)  ! loop: lin
+        DO ij = 1 , num_tiles
+          DO j=j_start(ij),j_end(ij)
+          DO k=kme-1, kms, -1
+@@ -544,7 +558,7 @@
+          ENDDO
+          ENDDO
+        ENDDO
+-!      !$OMP END PARALLEL DO
++      !$OMP END PARALLEL DO
+ 
+      CASE (WSM3SCHEME)
+ !      nothing to do here
+@@ -557,8 +571,9 @@
+        xrho_g = 500.
+        xam_g = 3.1415926536/6.0*xrho_g
+        N0exp = 4.e6
+-!      !$OMP PARALLEL DO   &
+-!      !$OMP PRIVATE ( ij )
++      !$OMP PARALLEL DO DEFAULT(NONE) &
++      !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,N0exp,xam_g,cgg,cge) &
++      !$OMP PRIVATE(ij,i,j,k,lam_exp)  ! loop: wsm6
+        DO ij = 1 , num_tiles
+          DO j=j_start(ij),j_end(ij)
+          DO k=kme-1, kms, -1
+@@ -570,7 +585,7 @@
+          ENDDO
+          ENDDO
+        ENDDO
+-!      !$OMP END PARALLEL DO
++      !$OMP END PARALLEL DO
+ 
+      CASE (WDM5SCHEME)
+ !      nothing to do here
+@@ -584,8 +599,9 @@
+          N0exp = 4.e4
+        endif
+        xam_g = 3.1415926536/6.0*xrho_g
+-!      !$OMP PARALLEL DO   &
+-!      !$OMP PRIVATE ( ij )
++      !$OMP PARALLEL DO DEFAULT(NONE) &
++      !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,N0exp,xam_g,cgg,cge) &
++      !$OMP PRIVATE(ij,i,j,k,lam_exp)  ! loop: wdm6
+        DO ij = 1 , num_tiles
+          DO j=j_start(ij),j_end(ij)
+          DO k=kme-1, kms, -1
+@@ -597,7 +613,7 @@
+          ENDDO
+          ENDDO
+        ENDDO
+-!      !$OMP END PARALLEL DO
++      !$OMP END PARALLEL DO
+ 
+      CASE (GSFCGCESCHEME)
+       if (gsfcgce_2ice.eq.0 .OR. gsfcgce_2ice.eq.2) then
+@@ -609,8 +625,9 @@
+        endif
+        xam_g = 3.1415926536/6.0*xrho_g
+        N0exp = 4.e4
+-!      !$OMP PARALLEL DO   &
+-!      !$OMP PRIVATE ( ij )
++      !$OMP PARALLEL DO DEFAULT(NONE) &
++      !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,N0exp,xam_g,cgg,cge) &
++      !$OMP PRIVATE(ij,i,j,k,lam_exp)  ! loop: gsfc
+        DO ij = 1 , num_tiles
+          DO j=j_start(ij),j_end(ij)
+          DO k=kme-1, kms, -1
+@@ -622,7 +639,7 @@
+          ENDDO
+          ENDDO
+        ENDDO
+-!      !$OMP END PARALLEL DO
++      !$OMP END PARALLEL DO
+       endif
+ 
+      CASE (SBU_YLINSCHEME)
+@@ -645,8 +662,9 @@
+        enddo
+ 
+       if (.not.(PRESENT(ng_curr))) then
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qr,temp_nr,qr_curr,nr_curr,rho) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: thom_qrnr
+       DO ij = 1 , num_tiles
+        DO j=j_start(ij),j_end(ij)
+        DO k=kms,kme-1
+@@ -657,10 +675,11 @@
+        ENDDO
+        ENDDO
+       ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,xam_g,xbm_g,cgg,cge) &
++  !$OMP PRIVATE(ij,i,j,k,ygra1,zans1,N0exp,lam_exp,lamg,N0_g)  ! loop: thom_ng
+       DO ij = 1 , num_tiles
+        DO j=j_start(ij),j_end(ij)
+        DO i=i_start(ij),i_end(ij)
+@@ -677,7 +696,7 @@
+        ENDDO
+        ENDDO
+       ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+       endif
+ 
+@@ -686,8 +705,9 @@
+ 
+        scheme_has_graupel = .true.
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_qb,idx_bg) &
++  !$OMP PRIVATE(ij,i,j,k)  ! loop: thomgh_idx
+       DO ij = 1 , num_tiles
+        DO j=j_start(ij),j_end(ij)
+         DO k=kme-1, kms, -1
+@@ -698,7 +718,7 @@
+        ENDDO
+        ENDDO
+       ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+ 
+ !    CASE (MORR_MILB_P3)
+@@ -758,8 +778,9 @@
+ 
+ !       if (.NOT.(PRESENT(nh_curr).OR.PRESENT(ng_curr)) ) then
+        if ( config_flags%nssl_2moment_on == 0 ) then ! single-moment
+-!      !$OMP PARALLEL DO   &
+-!      !$OMP PRIVATE ( ij )
++      !$OMP PARALLEL DO DEFAULT(NONE) &
++      !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,N0exp,xam_g,cgg,cge) &
++      !$OMP PRIVATE(ij,i,j,k,lam_exp)  ! loop: nssl
+        DO ij = 1 , num_tiles
+          DO j=j_start(ij),j_end(ij)
+          DO k=kme-1, kms, -1
+@@ -771,7 +792,7 @@
+          ENDDO
+          ENDDO
+        ENDDO
+-!      !$OMP END PARALLEL DO
++      !$OMP END PARALLEL DO
+        endif
+ 
+ !    CASE (NSSL_3MOM)
+@@ -796,6 +817,7 @@
+    if (scheme_has_graupel) then
+ 
+ !..Create bins of graupel/hail (from 500 microns up to 7.5 cm).
++      have_qvolg = PRESENT(qvolg_curr)
+       xxDx(1) = 500.D-6
+       xxDx(ngbins+1) = 0.075d0
+       do n = 2, ngbins
+@@ -808,14 +830,15 @@
+       enddo
+ 
+ 
+-!  !$OMP PARALLEL DO   &
+-!  !$OMP PRIVATE ( ij )
++  !$OMP PARALLEL DO DEFAULT(NONE) &
++  !$OMP SHARED(num_tiles,i_start,i_end,j_start,j_end,kms,kme,temp_qg,temp_ng,idx_bg,have_qvolg,xam_g,xbm_g,xmu_g,cgg,cge,xxDg,xdtg,hail_maxk1,hail_max2d) &
++  !$OMP PRIVATE(ij,i,j,k,xxam_g,lamg,N0_g,sum_ng,sum_t,ng,f_d,hail_max,hail_max_sp)  ! loop: hail
+       DO ij = 1 , num_tiles
+         DO j=j_start(ij),j_end(ij)
+         DO k=kms,kme-1
+         DO i=i_start(ij),i_end(ij)
+            if (temp_qg(i,k,j) .LT. 1.E-6) CYCLE
+-           IF (PRESENT(qvolg_curr)) THEN
++           IF (have_qvolg) THEN
+             xxam_g = 3.1415926536/6.0*xrho_gh(idx_bg(i,k,j))
+             IF (xrho_gh(idx_bg(i,k,j)).lt.350.0) CYCLE
+            ELSE
+@@ -854,7 +877,7 @@
+         ENDDO
+         ENDDO
+       ENDDO
+-!  !$OMP END PARALLEL DO
++  !$OMP END PARALLEL DO
+ 
+    endif
+ 

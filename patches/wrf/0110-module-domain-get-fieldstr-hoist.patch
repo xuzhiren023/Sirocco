@@ -1,0 +1,34 @@
+From: Sirocco
+Subject: [PATCH 0110] module-domain-get-fieldstr-hoist
+
+SPDX-License-Identifier: Apache-2.0
+
+Hoist the loop-invariant work out of get_fieldstr in module_domain.
+
+---
+diff -u a/frame/module_domain.F b/frame/module_domain.F
+--- a/frame/module_domain.F
++++ b/frame/module_domain.F
+@@ -996,18 +996,18 @@
+      LOGICAL,       INTENT(INOUT) :: noerr     ! status
+      !local
+      INTEGER, PARAMETER :: MAX_DEXES = 1000
+-     INTEGER I, PREV, IDEX
++     INTEGER I, PREV, IDEX, NLAST
+      INTEGER DEXES(MAX_DEXES)
+-     outstr = ""
++     outstr = ""; nlast = LEN(TRIM(instr))
+      prev = 1
+      dexes(1) = 1
+      DO i = 2,MAX_DEXES
+-       idex = INDEX(instr(prev:LEN(TRIM(instr))),c)
++       idex = INDEX(instr(prev:nlast),c)
+        IF ( idex .GT. 0 ) THEN
+          dexes(i) = idex+prev
+          prev = dexes(i)+1
+        ELSE
+-         dexes(i) = LEN(TRIM(instr))+2
++         dexes(i) = nlast+2
+        ENDIF
+      ENDDO
+ 

@@ -1,0 +1,18 @@
+--- a/libdispatch/dinstance.c
++++ b/libdispatch/dinstance.c
+@@ -31,6 +31,7 @@
+ static int type_alignment_initialized = 0;
+ 
+ /* Forward */
++static int dump_datar(int ncid, nc_type xtype, Position*, NCbytes* buf);
+ #ifdef USE_NETCDF4
+ static int reclaim_datar(int ncid, nc_type xtype, Position*);
+ static int reclaim_compound(int ncid, nc_type xtype, size_t size, size_t nfields, Position* offset);
+@@ -44,7 +45,6 @@
+ static int copy_enum(int ncid, nc_type xtype, nc_type basetype, Position* src, Position* dst);
+ static int copy_opaque(int ncid, nc_type xtype, size_t size, Position* src,Position* dst);
+ 
+-static int dump_datar(int ncid, nc_type xtype, Position*, NCbytes* buf);
+ static int dump_compound(int ncid, nc_type xtype, size_t size, size_t nfields, Position* offset, NCbytes* buf);
+ static int dump_vlen(int ncid, nc_type xtype, nc_type basetype, Position* offset, NCbytes* buf);
+ static int dump_enum(int ncid, nc_type xtype, nc_type basetype, Position* offset, NCbytes* buf);

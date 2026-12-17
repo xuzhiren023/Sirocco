@@ -1,0 +1,27 @@
+From: Sirocco
+Subject: [PATCH 0003] build-makefile-rpc-type-cross
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: rpc_type_cross target - detect the RPC header flavour by preprocessing with the target
+compiler (no target execution).
+
+---
+--- a/Makefile
++++ b/Makefile
+@@ -1146,6 +1146,15 @@
+ rpc_test:
+ 	@cd tools ; /bin/rm -f rpc_test.exe ; $(SCC) -DUSE_TIRPC -o rpc_test.exe rpc_test.c ; $(SCC) -o rpc_test.exe rpc_test.c; cd ..
+ 
++# Header identity only: preprocess with the selected target compiler.
++rpc_type_cross:
++	@rm -f tools/rpc_type.cross tools/rpc_macros.cross
++	@if $(SCC) -E -dM tools/rpc_test.c > tools/rpc_macros.cross 2>/dev/null && grep -q '^#define _RPC_TYPES_H' tools/rpc_macros.cross ; then \
++	  echo rpc > tools/rpc_type.cross ; \
++	elif $(SCC) -DUSE_TIRPC -E -dM tools/rpc_test.c > tools/rpc_macros.cross 2>/dev/null && grep -q '^#define _TIRPC_TYPES_H' tools/rpc_macros.cross ; then \
++	  echo tirpc > tools/rpc_type.cross ; \
++	else exit 1 ; fi
++
+ toolsdir :
+ 	@ echo '--------------------------------------'
+ 	if [ $(WRF_PLUS_CORE) -eq 0 ] ; then \

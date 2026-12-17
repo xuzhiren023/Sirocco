@@ -1,0 +1,18 @@
+--- a/configure
++++ b/configure
+@@ -7118,10 +7118,11 @@
+ _ACEOF
+         if test "$cross_compiling" = yes
+ then :
+-  { { printf "%s\n" "$as_me:${as_lineno-$LINENO}: error: in \`$ac_pwd':" >&5
+-printf "%s\n" "$as_me: error: in \`$ac_pwd':" >&2;}
+-as_fn_error $? "cannot run test program while cross compiling
+-See \`config.log' for more details" "$LINENO" 5; }
++  if test -z "$HDF5_KNC_LDBL_DIG" || test -z "$HDF5_KNC_FLT128_DIG"; then
++    as_fn_error $? "Cross precision requires measured KNC values" "$LINENO" 5
++  fi
++  LDBL_DIG=$HDF5_KNC_LDBL_DIG
++  FLT128_DIG=$HDF5_KNC_FLT128_DIG
+ else $as_nop
+   if ac_fn_c_try_run "$LINENO"
+ then :

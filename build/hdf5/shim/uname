@@ -1,0 +1,6 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Real uname with the node name replaced by "localhost" (configure's "Uname information" line).
+# build_hdf5_neutral.sh later replaces that line with neutral text (normalise_hdf5_settings.py).
+n=$(/usr/bin/uname -n); out=$(/usr/bin/uname "$@"); rc=$?
+printf '%s\n' "${out//$n/localhost}"; exit $rc

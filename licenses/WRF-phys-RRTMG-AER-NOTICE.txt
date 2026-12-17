@@ -1,0 +1,25 @@
+RRTMG radiation code (AER) in WRF 4.8.0
+=======================================
+
+The RRTMG longwave and shortwave modules of WRF 4.8.0 (phys/module_ra_rrtmg_lw.F and
+module_ra_rrtmg_sw.F, and the lwf/swf/lwk/swk variants, which carry the same notice) are part of the
+WRF build linked into the executables in bin/, and Sirocco patch 0104 modifies
+module_ra_rrtmg_sw.F. Their source carries the following notice, reproduced here as the notice
+requires. The block below is copied verbatim from phys/module_ra_rrtmg_sw.F (comment markers kept):
+
+!  --------------------------------------------------------------------------
+! |                                                                          |
+! |  Copyright 2006-2008, Atmospheric & Environmental Research, Inc. (AER).  |
+! |  This software may be used, copied, or redistributed as long as it is    |
+! |  not sold and this copyright notice is reproduced on each copy made.     |
+! |  This model is provided as is without any express or implied warranties. |
+! |                       (http://www.rtweb.aer.com/)                        |
+! |                                                                          |
+!  --------------------------------------------------------------------------
+
+The same notice text appears in those files with these copyright years:
+  Copyright 2002-2008, Atmospheric & Environmental Research, Inc. (AER).
+  Copyright 2002-2009, Atmospheric & Environmental Research, Inc. (AER).
+  Copyright 2002-2013, Atmospheric & Environmental Research, Inc. (AER).
+  Copyright 2006-2008, Atmospheric & Environmental Research, Inc. (AER).
+  Copyright 2006-2009, Atmospheric & Environmental Research, Inc. (AER).

@@ -1,0 +1,583 @@
+From: Sirocco
+Subject: [PATCH 0102] k6-advection-imci
+
+SPDX-License-Identifier: Apache-2.0
+
+K6: IMCI advection family (advect-pf, pd-xflux, pd-yflux kernels) in module_advect_em.
+The kernel-miss path is the upstream flux loop (no FP64 flux helpers); note that phi_as_f5
+evaluates its flux rows in double precision, the upstream fallback in default precision.
+
+---
+diff -u a/dyn_em/module_advect_em.F b/dyn_em/module_advect_em.F
+--- a/dyn_em/module_advect_em.F
++++ b/dyn_em/module_advect_em.F
+@@ -174,6 +174,11 @@
+    ! Local data
+    
+    INTEGER :: i, j, k, itf, jtf, ktf
++    ! Sirocco K6: IMCI kernel rows with the original loops as fallback
++    INTEGER(KIND=8) :: phi_k6_ptrs(16)
++    INTEGER :: phi_k6_shape(5), phi_k6_ok
++    REAL :: phi_k6_params(4)
++    INTEGER, EXTERNAL :: phi_adv_hf5, phi_adv_vf3
+    INTEGER :: i_start, i_end, j_start, j_end
+    INTEGER :: i_start_f, i_end_f, j_start_f, j_end_f
+    INTEGER :: jmin, jmax, jp, jm, imin, imax, im, ip
+@@ -554,6 +559,22 @@
+ 
+       IF( (j >= j_start_f ) .and. (j <= j_end_f) ) THEN  ! use full stencil
+ 
++        ! Sirocco K6: flux5 rows, y phase; the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end >= i_start .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(u(i_start,kts,j-3))
++          phi_k6_ptrs(2)=LOC(u(i_start,kts,j-2))
++          phi_k6_ptrs(3)=LOC(u(i_start,kts,j-1))
++          phi_k6_ptrs(4)=LOC(u(i_start,kts,j))
++          phi_k6_ptrs(5)=LOC(u(i_start,kts,j+1))
++          phi_k6_ptrs(6)=LOC(u(i_start,kts,j+2))
++          phi_k6_ptrs(7)=LOC(rv(i_start,kts,j))
++          phi_k6_ptrs(8)=LOC(rv(i_start-1,kts,j))
++          phi_k6_ptrs(9)=LOC(fqy(i_start,kts,jp1))
++          phi_k6_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+1, time_step /)
++          phi_k6_ok = phi_adv_hf5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start, i_end
+           vel = 0.5*(rv(i,k,j)+rv(i-1,k,j))
+@@ -562,6 +583,7 @@
+                   u(i,k,j  ), u(i,k,j+1), u(i,k,j+2),  vel )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ !  we must be close to some boundary where we need to reduce the order of the stencil
+ 
+@@ -676,6 +698,22 @@
+ 
+ !  5th or 6th order flux
+ 
++        ! Sirocco K6: flux5 rows, x phase; the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end_f >= i_start_f .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(u(i_start_f-3,kts,j))
++          phi_k6_ptrs(2)=LOC(u(i_start_f-2,kts,j))
++          phi_k6_ptrs(3)=LOC(u(i_start_f-1,kts,j))
++          phi_k6_ptrs(4)=LOC(u(i_start_f,kts,j))
++          phi_k6_ptrs(5)=LOC(u(i_start_f+1,kts,j))
++          phi_k6_ptrs(6)=LOC(u(i_start_f+2,kts,j))
++          phi_k6_ptrs(7)=LOC(ru(i_start_f,kts,j))
++          phi_k6_ptrs(8)=LOC(ru(i_start_f-1,kts,j))
++          phi_k6_ptrs(9)=LOC(fqx(i_start_f,kts))
++          phi_k6_shape = (/ i_end_f-i_start_f+1, ktf-kts+1, ime-ims+1, ite-its+3, time_step /)
++          phi_k6_ok = phi_adv_hf5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start_f, i_end_f
+           vel = 0.5*(ru(i,k,j)+ru(i-1,k,j))
+@@ -685,6 +723,7 @@
+                                          vel                     )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ !  lower order fluxes close to boundaries (if not periodic or symmetric)
+ !  specified uses upstream normal wind at boundaries
+@@ -1471,6 +1510,17 @@
+ 
+       DO j = j_start, j_end
+ 
++         ! Sirocco K6: vertical flux3 rows; the original loops below are the fallback.
++         phi_k6_ok = 0
++         IF (i_end >= i_start .AND. ktf-1 >= kts+2) THEN
++           phi_k6_ptrs(1)=LOC(u(i_start,kts+2,j))
++           phi_k6_ptrs(2)=LOC(rom(i_start-1,kts+2,j))
++           phi_k6_ptrs(3)=LOC(rom(i_start,kts+2,j))
++           phi_k6_ptrs(4)=LOC(vflux(i_start,kts+2))
++           phi_k6_shape = (/ i_end-i_start+1, ktf-1-(kts+2)+1, ime-ims+1, ite-its+1, time_step /)
++           phi_k6_ok = phi_adv_vf3(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++         ENDIF
++         IF (phi_k6_ok == 0) THEN
+          DO k=kts+2,ktf-1
+          DO i = i_start, i_end
+            vel=0.5*(rom(i-1,k,j)+rom(i,k,j))
+@@ -1479,6 +1529,7 @@
+                    u(i,k  ,j), u(i,k+1,j),  -vel )
+          ENDDO
+          ENDDO
++         ENDIF
+ 
+          DO i = i_start, i_end
+ 
+@@ -1579,6 +1630,11 @@
+    ! Local data
+    
+    INTEGER :: i, j, k, itf, jtf, ktf
++    ! Sirocco K6: IMCI kernel rows with the original loops as fallback
++    INTEGER(KIND=8) :: phi_k6_ptrs(16)
++    INTEGER :: phi_k6_shape(5), phi_k6_ok
++    REAL :: phi_k6_params(4)
++    INTEGER, EXTERNAL :: phi_adv_hf5, phi_adv_vf3
+    INTEGER :: i_start, i_end, j_start, j_end
+    INTEGER :: i_start_f, i_end_f, j_start_f, j_end_f
+    INTEGER :: jmin, jmax, jp, jm, imin, imax
+@@ -1965,6 +2021,22 @@
+ 
+       IF( (j >= j_start_f ) .and. (j <= j_end_f) ) THEN
+ 
++        ! Sirocco K6: flux5 rows, y phase; the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end >= i_start .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(v(i_start,kts,j-3))
++          phi_k6_ptrs(2)=LOC(v(i_start,kts,j-2))
++          phi_k6_ptrs(3)=LOC(v(i_start,kts,j-1))
++          phi_k6_ptrs(4)=LOC(v(i_start,kts,j))
++          phi_k6_ptrs(5)=LOC(v(i_start,kts,j+1))
++          phi_k6_ptrs(6)=LOC(v(i_start,kts,j+2))
++          phi_k6_ptrs(7)=LOC(rv(i_start,kts,j))
++          phi_k6_ptrs(8)=LOC(rv(i_start,kts,j-1))
++          phi_k6_ptrs(9)=LOC(fqy(i_start,kts,jp1))
++          phi_k6_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+1, time_step /)
++          phi_k6_ok = phi_adv_hf5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start, i_end
+           vel = 0.5*(rv(i,k,j)+rv(i,k,j-1))
+@@ -1973,6 +2045,7 @@
+                   v(i,k,j  ), v(i,k,j+1), v(i,k,j+2),  vel )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ !  we must be close to some boundary where we need to reduce the order of the stencil
+ !  specified uses upstream normal wind at boundaries
+@@ -2099,6 +2172,22 @@
+ 
+ !  5th or 6th order flux
+ 
++        ! Sirocco K6: flux5 rows, x phase; the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end_f >= i_start_f .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(v(i_start_f-3,kts,j))
++          phi_k6_ptrs(2)=LOC(v(i_start_f-2,kts,j))
++          phi_k6_ptrs(3)=LOC(v(i_start_f-1,kts,j))
++          phi_k6_ptrs(4)=LOC(v(i_start_f,kts,j))
++          phi_k6_ptrs(5)=LOC(v(i_start_f+1,kts,j))
++          phi_k6_ptrs(6)=LOC(v(i_start_f+2,kts,j))
++          phi_k6_ptrs(7)=LOC(ru(i_start_f,kts,j))
++          phi_k6_ptrs(8)=LOC(ru(i_start_f,kts,j-1))
++          phi_k6_ptrs(9)=LOC(fqx(i_start_f,kts))
++          phi_k6_shape = (/ i_end_f-i_start_f+1, ktf-kts+1, ime-ims+1, ite-its+2, time_step /)
++          phi_k6_ok = phi_adv_hf5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start_f, i_end_f
+           vel = 0.5*(ru(i,k,j)+ru(i,k,j-1))
+@@ -2108,6 +2197,7 @@
+                                          vel                     )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ !  lower order fluxes close to boundaries (if not periodic or symmetric)
+ 
+@@ -2963,6 +3053,17 @@
+       DO j = j_start, j_end
+ 
+ 
++         ! Sirocco K6: vertical flux3 rows; the original loops below are the fallback.
++         phi_k6_ok = 0
++         IF (i_end >= i_start .AND. ktf-1 >= kts+2) THEN
++           phi_k6_ptrs(1)=LOC(v(i_start,kts+2,j))
++           phi_k6_ptrs(2)=LOC(rom(i_start,kts+2,j))
++           phi_k6_ptrs(3)=LOC(rom(i_start,kts+2,j-1))
++           phi_k6_ptrs(4)=LOC(vflux(i_start,kts+2))
++           phi_k6_shape = (/ i_end-i_start+1, ktf-1-(kts+2)+1, ime-ims+1, ite-its+1, time_step /)
++           phi_k6_ok = phi_adv_vf3(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++         ENDIF
++         IF (phi_k6_ok == 0) THEN
+          DO k=kts+2,ktf-1
+          DO i = i_start, i_end
+            vel=0.5*(rom(i,k,j)+rom(i,k,j-1))
+@@ -2971,6 +3072,7 @@
+                    v(i,k  ,j), v(i,k+1,j), -vel )
+          ENDDO
+          ENDDO
++         ENDIF
+ 
+          DO i = i_start, i_end
+            k=kts+1
+@@ -3078,6 +3180,11 @@
+    ! Local data
+    
+    INTEGER :: i, j, k, itf, jtf, ktf
++    ! Sirocco K6: IMCI kernel rows with the original loops as fallback
++    INTEGER(KIND=8) :: phi_k6_ptrs(16)
++    INTEGER :: phi_k6_shape(5), phi_k6_ok
++    REAL :: phi_k6_params(4)
++    INTEGER, EXTERNAL :: phi_as_f5, phi_adv_vf3
+    INTEGER :: i_start, i_end, j_start, j_end
+    INTEGER :: i_start_f, i_end_f, j_start_f, j_end_f
+    INTEGER :: jmin, jmax, jp, jm, imin, imax
+@@ -3453,6 +3560,21 @@
+ 
+       IF( (j >= j_start_f ) .and. (j <= j_end_f) ) THEN ! use full stencil
+ 
++        ! Sirocco K6: fp64 flux5 rows (y phase); the original (default-precision) loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end >= i_start .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(field(i_start,kts,j-3))
++          phi_k6_ptrs(2)=LOC(field(i_start,kts,j-2))
++          phi_k6_ptrs(3)=LOC(field(i_start,kts,j-1))
++          phi_k6_ptrs(4)=LOC(field(i_start,kts,j))
++          phi_k6_ptrs(5)=LOC(field(i_start,kts,j+1))
++          phi_k6_ptrs(6)=LOC(field(i_start,kts,j+2))
++          phi_k6_ptrs(7)=LOC(rv(i_start,kts,j))
++          phi_k6_ptrs(8)=LOC(fqy(i_start,kts,jp1))
++          phi_k6_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+1, time_step /)
++          phi_k6_ok = phi_as_f5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start, i_end
+           vel = rv(i,k,j)
+@@ -3461,6 +3583,7 @@
+                   field(i,k,j  ), field(i,k,j+1), field(i,k,j+2),  vel )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ 
+       ELSE IF ( j == jds+1 ) THEN   ! 2nd order flux next to south boundary
+@@ -3577,6 +3700,21 @@
+ 
+ !  5th or 6th order flux
+ 
++        ! Sirocco K6: fp64 flux5 rows (x phase); the original (default-precision) loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end_f >= i_start_f .AND. ktf >= kts) THEN
++          phi_k6_ptrs(1)=LOC(field(i_start_f-3,kts,j))
++          phi_k6_ptrs(2)=LOC(field(i_start_f-2,kts,j))
++          phi_k6_ptrs(3)=LOC(field(i_start_f-1,kts,j))
++          phi_k6_ptrs(4)=LOC(field(i_start_f,kts,j))
++          phi_k6_ptrs(5)=LOC(field(i_start_f+1,kts,j))
++          phi_k6_ptrs(6)=LOC(field(i_start_f+2,kts,j))
++          phi_k6_ptrs(7)=LOC(ru(i_start_f,kts,j))
++          phi_k6_ptrs(8)=LOC(fqx(i_start_f,kts))
++          phi_k6_shape = (/ i_end_f-i_start_f+1, ktf-kts+1, ime-ims+1, ite-its+2, time_step /)
++          phi_k6_ok = phi_as_f5(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start_f, i_end_f
+           vel = ru(i,k,j)
+@@ -3586,6 +3724,7 @@
+                                          vel                             )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+ !  lower order fluxes close to boundaries (if not periodic or symmetric)
+ 
+@@ -4307,6 +4446,17 @@
+ 
+       DO j = j_start, j_end
+ 
++         ! Sirocco K6: vertical flux3 rows; the original loops below are the fallback.
++         phi_k6_ok = 0
++         IF (i_end >= i_start .AND. ktf-1 >= kts+2) THEN
++           phi_k6_ptrs(1)=LOC(field(i_start,kts+2,j))
++           phi_k6_ptrs(2)=LOC(rom(i_start,kts+2,j))
++           phi_k6_ptrs(3)=LOC(rom(i_start,kts+2,j))
++           phi_k6_ptrs(4)=LOC(vflux(i_start,kts+2))
++           phi_k6_shape = (/ i_end-i_start+1, ktf-1-(kts+2)+1, ime-ims+1, ite-its+1, time_step /)
++           phi_k6_ok = phi_adv_vf3(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++         ENDIF
++         IF (phi_k6_ok == 0) THEN
+          DO k=kts+2,ktf-1
+          DO i = i_start, i_end
+            vel=rom(i,k,j)
+@@ -4315,6 +4465,7 @@
+                    field(i,k  ,j), field(i,k+1,j),  -vel )
+          ENDDO
+          ENDDO
++         ENDIF
+ 
+          DO i = i_start, i_end
+ 
+@@ -4413,6 +4564,11 @@
+    ! Local data
+    
+    INTEGER :: i, j, k, itf, jtf, ktf
++    ! Sirocco K6: IMCI kernel rows with the original loops as fallback
++    INTEGER(KIND=8) :: phi_k6_ptrs(16)
++    INTEGER :: phi_k6_shape(5), phi_k6_ok
++    REAL :: phi_k6_params(4)
++    INTEGER, EXTERNAL :: phi_adv_hf5w, phi_adv_vf3
+    INTEGER :: i_start, i_end, j_start, j_end
+    INTEGER :: i_start_f, i_end_f, j_start_f, j_end_f
+    INTEGER :: jmin, jmax, jp, jm, imin, imax
+@@ -4842,6 +4998,24 @@
+ 
+       IF( (j >= j_start_f ) .and. (j <= j_end_f) ) THEN
+ 
++        ! Sirocco K6: flux5 rows, y phase (w, levels kts+1..ktf); the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end >= i_start .AND. ktf >= kts+1) THEN
++          phi_k6_ptrs(1)=LOC(w(i_start,kts+1,j-3))
++          phi_k6_ptrs(2)=LOC(w(i_start,kts+1,j-2))
++          phi_k6_ptrs(3)=LOC(w(i_start,kts+1,j-1))
++          phi_k6_ptrs(4)=LOC(w(i_start,kts+1,j))
++          phi_k6_ptrs(5)=LOC(w(i_start,kts+1,j+1))
++          phi_k6_ptrs(6)=LOC(w(i_start,kts+1,j+2))
++          phi_k6_ptrs(7)=LOC(rv(i_start,kts+1,j))
++          phi_k6_ptrs(8)=LOC(rv(i_start,kts,j))
++          phi_k6_ptrs(9)=LOC(fqy(i_start,kts+1,jp1))
++          phi_k6_ptrs(10)=LOC(fzm(kts+1))
++          phi_k6_ptrs(11)=LOC(fzp(kts+1))
++          phi_k6_shape = (/ i_end-i_start+1, ktf-kts, ime-ims+1, ite-its+1, time_step /)
++          phi_k6_ok = phi_adv_hf5w(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts+1,ktf
+         DO i = i_start, i_end
+           vel = fzm(k)*rv(i,k,j)+fzp(k)*rv(i,k-1,j)
+@@ -4850,6 +5024,7 @@
+                   w(i,k,j  ), w(i,k,j+1), w(i,k,j+2),  vel )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+         k = ktf+1
+         DO i = i_start, i_end
+@@ -4999,6 +5174,24 @@
+ 
+ !  5th or 6th order flux
+ 
++        ! Sirocco K6: flux5 rows, x phase (w, levels kts+1..ktf); the original loops below are the fallback.
++        phi_k6_ok = 0
++        IF (i_end_f >= i_start_f .AND. ktf >= kts+1) THEN
++          phi_k6_ptrs(1)=LOC(w(i_start_f-3,kts+1,j))
++          phi_k6_ptrs(2)=LOC(w(i_start_f-2,kts+1,j))
++          phi_k6_ptrs(3)=LOC(w(i_start_f-1,kts+1,j))
++          phi_k6_ptrs(4)=LOC(w(i_start_f,kts+1,j))
++          phi_k6_ptrs(5)=LOC(w(i_start_f+1,kts+1,j))
++          phi_k6_ptrs(6)=LOC(w(i_start_f+2,kts+1,j))
++          phi_k6_ptrs(7)=LOC(ru(i_start_f,kts+1,j))
++          phi_k6_ptrs(8)=LOC(ru(i_start_f,kts,j))
++          phi_k6_ptrs(9)=LOC(fqx(i_start_f,kts+1))
++          phi_k6_ptrs(10)=LOC(fzm(kts+1))
++          phi_k6_ptrs(11)=LOC(fzp(kts+1))
++          phi_k6_shape = (/ i_end_f-i_start_f+1, ktf-kts, ime-ims+1, ite-its+2, time_step /)
++          phi_k6_ok = phi_adv_hf5w(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++        ENDIF
++        IF (phi_k6_ok == 0) THEN
+         DO k=kts+1,ktf
+         DO i = i_start_f, i_end_f
+           vel = fzm(k)*ru(i,k,j)+fzp(k)*ru(i,k-1,j)
+@@ -5008,6 +5201,7 @@
+                                   vel                     )
+         ENDDO
+         ENDDO
++        ENDIF
+ 
+         k = ktf+1
+         DO i = i_start_f, i_end_f
+@@ -5997,6 +6191,17 @@
+ 
+       DO j = j_start, j_end
+ 
++         ! Sirocco K6: vertical flux3 rows; the original loops below are the fallback.
++         phi_k6_ok = 0
++         IF (i_end >= i_start .AND. ktf >= kts+2) THEN
++           phi_k6_ptrs(1)=LOC(w(i_start,kts+2,j))
++           phi_k6_ptrs(2)=LOC(rom(i_start,kts+2,j))
++           phi_k6_ptrs(3)=LOC(rom(i_start,kts+1,j))
++           phi_k6_ptrs(4)=LOC(vflux(i_start,kts+2))
++           phi_k6_shape = (/ i_end-i_start+1, ktf-(kts+2)+1, ime-ims+1, ite-its+1, time_step /)
++           phi_k6_ok = phi_adv_vf3(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++         ENDIF
++         IF (phi_k6_ok == 0) THEN
+          DO k=kts+2,ktf
+ !DEC$ vector always
+          DO i = i_start, i_end
+@@ -6006,6 +6211,7 @@
+                    w(i,k  ,j), w(i,k+1,j), -vel )
+          ENDDO
+          ENDDO
++         ENDIF
+ 
+          DO i = i_start, i_end
+ 
+@@ -6135,6 +6341,11 @@
+    ! Local data
+    
+    INTEGER :: i, j, k, itf, jtf, ktf
++    ! Sirocco K6: IMCI kernel rows with the original loops as fallback
++    INTEGER(KIND=8) :: phi_k6_ptrs(16)
++    INTEGER :: phi_k6_shape(5), phi_k6_ok
++    REAL :: phi_k6_params(4)
++    INTEGER, EXTERNAL :: phi_pd_vz, phi_pd_lim
+    INTEGER :: i_start, i_end, j_start, j_end
+    INTEGER :: i_start_f, i_end_f, j_start_f, j_end_f
+    INTEGER :: jmin, jmax, jp, jm, imin, imax
+@@ -6189,6 +6400,14 @@
+ !      flux_upwind(q_im1, q_i, cr ) = 0.
+ 
+     REAL     :: dx,dy,dz
++    INTEGER(KIND=8) :: phi_y_ptrs(9)
++    INTEGER :: phi_y_shape(7),phi_y_ok
++    INTEGER, EXTERNAL :: phi_pd_yphase
++    REAL :: phi_y_parameters(2)
++    INTEGER(KIND=8) :: phi_flux_ptrs(9)
++    INTEGER :: phi_flux_shape(5),phi_flux_ok
++    INTEGER, EXTERNAL :: phi_pd_xphase
++    REAL :: phi_flux_parameters(2)
+ 
+     LOGICAL, PARAMETER :: pd_limit = .true.
+ 
+@@ -6552,6 +6771,21 @@
+ 
+       IF( (j >= j_start_f ) .and. (j <= j_end_f) ) THEN ! use full stencil
+ 
++        IF (i_end >= i_start .AND. ktf >= kts) THEN
++          phi_y_ptrs(1)=LOC(field(i_start,kts,j))
++          phi_y_ptrs(2)=LOC(field_old(i_start,kts,j))
++          phi_y_ptrs(3)=LOC(rv(i_start,kts,j))
++          phi_y_ptrs(4)=LOC(msftx(i_start,j))
++          phi_y_ptrs(5)=LOC(mut(i_start,j))
++          phi_y_ptrs(6)=LOC(c1(kts))
++          phi_y_ptrs(7)=LOC(c2(kts))
++          phi_y_ptrs(8)=LOC(fqy(i_start,kts,j))
++          phi_y_ptrs(9)=LOC(fqyl(i_start,kts,j))
++          phi_y_shape=(/ i_end-i_start+1,ktf-kts+1,ime-ims+1,ite-its+4, &
++              time_step,(ime-ims+1)*(kme-kms+1),ime-ims+1 /)
++          phi_y_parameters=(/ rdy,dt /)
++          phi_y_ok=phi_pd_yphase(phi_y_ptrs,phi_y_shape,phi_y_parameters)
++          IF (phi_y_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start, i_end
+ 
+@@ -6569,6 +6803,8 @@
+ 
+         ENDDO
+         ENDDO
++          ENDIF
++        ENDIF
+ 
+       ELSE IF ( j == jds+1 ) THEN   ! 2nd order flux next to south boundary
+ 
+@@ -6683,6 +6919,21 @@
+ 
+ !  5th order flux
+ 
++        IF (i_end_f >= i_start_f .AND. ktf >= kts) THEN
++          phi_flux_ptrs(1)=LOC(field(i_start_f,kts,j))
++          phi_flux_ptrs(2)=LOC(field_old(i_start_f,kts,j))
++          phi_flux_ptrs(3)=LOC(ru(i_start_f,kts,j))
++          phi_flux_ptrs(4)=LOC(msfty(i_start_f,j))
++          phi_flux_ptrs(5)=LOC(mut(i_start_f,j))
++          phi_flux_ptrs(6)=LOC(c1(kts))
++          phi_flux_ptrs(7)=LOC(c2(kts))
++          phi_flux_ptrs(8)=LOC(fqx(i_start_f,kts,j))
++          phi_flux_ptrs(9)=LOC(fqxl(i_start_f,kts,j))
++          phi_flux_shape = (/ i_end_f-i_start_f+1,ktf-kts+1, &
++              ime-ims+1,ite-its+4,time_step /)
++          phi_flux_parameters = (/ rdx,dt /)
++          phi_flux_ok=phi_pd_xphase(phi_flux_ptrs,phi_flux_shape,phi_flux_parameters)
++          IF (phi_flux_ok == 0) THEN
+         DO k=kts,ktf
+         DO i = i_start_f, i_end_f
+ 
+@@ -6700,6 +6951,8 @@
+ 
+         ENDDO
+         ENDDO
++          ENDIF
++        ENDIF
+ 
+ !  lower order fluxes close to boundaries (if not periodic or symmetric)
+ 
+@@ -7603,6 +7856,25 @@
+            fqzl(i,kde,j) = 0.
+          ENDDO
+ 
++         ! Sirocco K6: vertical flux block (flux3 inside, 2nd order at the first and last level); the original loops below are the fallback.
++         phi_k6_ok = 0
++         IF (i_end >= i_start .AND. ktf >= kts+1) THEN
++           phi_k6_ptrs(1)=LOC(field_old(i_start,kts+1,j))
++           phi_k6_ptrs(2)=LOC(field(i_start,kts+1,j))
++           phi_k6_ptrs(3)=LOC(rom(i_start,kts+1,j))
++           phi_k6_ptrs(4)=LOC(mut(i_start,j))
++           phi_k6_ptrs(5)=LOC(c1(kts+1))
++           phi_k6_ptrs(6)=LOC(c2(kts+1))
++           phi_k6_ptrs(7)=LOC(rdzw(kts+1))
++           phi_k6_ptrs(8)=LOC(fzm(kts+1))
++           phi_k6_ptrs(9)=LOC(fzp(kts+1))
++           phi_k6_ptrs(10)=LOC(fqz(i_start,kts+1,j))
++           phi_k6_ptrs(11)=LOC(fqzl(i_start,kts+1,j))
++           phi_k6_shape = (/ i_end-i_start+1, ktf-kts, ime-ims+1, ite-its+4, time_step /)
++           phi_k6_params(1) = dt
++           phi_k6_ok = phi_pd_vz(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++         ENDIF
++         IF (phi_k6_ok == 0) THEN
+          DO k=kts+2,ktf-1
+ !DEC$ vector always
+          DO i = i_start, i_end
+@@ -7641,6 +7913,7 @@
+            fqz(i,k,j) = fqz(i,k,j) - fqzl(i,k,j)
+ 
+          ENDDO
++         ENDIF
+ 
+       ENDDO
+ 
+@@ -7721,6 +7994,36 @@
+ 
+ !-- here is the limiter...
+ 
++   ! Sirocco K6: positive-definite limiter, ph_low/flux_out/scaling fused per cell and called per j plane (the kernel has no miss exit: it updates the
++   ! face fluxes in place, so the original three loop nests below are used only when the whole block is unsupported).
++   phi_k6_ok = 0
++   IF (i_end >= i_start .AND. ktf >= kts) THEN
++     phi_k6_params(1) = rdx
++     phi_k6_params(2) = rdy
++     phi_k6_params(3) = dt
++     phi_k6_shape = (/ i_end-i_start+1, ktf-kts+1, ime-ims+1, ite-its+4, time_step /)
++     DO j=j_start, j_end
++       phi_k6_ptrs(1)=LOC(field_old(i_start,kts,j))
++       phi_k6_ptrs(2)=LOC(mub(i_start,j))
++       phi_k6_ptrs(3)=LOC(mu_old(i_start,j))
++       phi_k6_ptrs(4)=LOC(msftx(i_start,j))
++       phi_k6_ptrs(5)=LOC(msfty(i_start,j))
++       phi_k6_ptrs(6)=LOC(c1(kts))
++       phi_k6_ptrs(7)=LOC(c2(kts))
++       phi_k6_ptrs(8)=LOC(rdzw(kts))
++       phi_k6_ptrs(9)=LOC(fqxl(i_start,kts,j))
++       phi_k6_ptrs(10)=LOC(fqyl(i_start,kts,j))
++       phi_k6_ptrs(11)=LOC(fqyl(i_start,kts,j+1))
++       phi_k6_ptrs(12)=LOC(fqzl(i_start,kts,j))
++       phi_k6_ptrs(13)=LOC(fqx(i_start,kts,j))
++       phi_k6_ptrs(14)=LOC(fqy(i_start,kts,j))
++       phi_k6_ptrs(15)=LOC(fqy(i_start,kts,j+1))
++       phi_k6_ptrs(16)=LOC(fqz(i_start,kts,j))
++       phi_k6_ok = phi_pd_lim(phi_k6_ptrs, phi_k6_shape, phi_k6_params)
++     ENDDO
++     phi_k6_ok = 1
++   ENDIF
++   IF (phi_k6_ok == 0) THEN
+    DO j=j_start, j_end
+    DO k=kts, ktf
+ #ifdef XEON_SIMD
+@@ -7777,6 +8080,7 @@
+    ENDDO
+    ENDDO
+    ENDDO
++   ENDIF
+ 
+    END IF
+ 

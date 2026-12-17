@@ -1,0 +1,109 @@
+From: Sirocco
+Subject: [PATCH 0103] k4-sint-imci
+
+SPDX-License-Identifier: Apache-2.0
+
+K4: SINT / SINTB nest interpolation through the sint-pf kernel, one IIM box per call.
+
+---
+diff -u a/share/sint.F b/share/sint.F
+--- a/share/sint.F
++++ b/share/sint.F
+@@ -23,6 +23,12 @@
+       INTEGER I,J,II,JJ,IIM
+       INTEGER N2STAR, N2END, N1STAR, N1END
+ !                                                                       
++      INTEGER(KIND=8) :: phi_si_ptrs(2)
++      INTEGER :: phi_si_shape(4), phi_si_ok
++      INTEGER, EXTERNAL :: phi_sint_pass
++      REAL :: phi_si_params(9), phi_si_posx, phi_si_negx, phi_si_posy, phi_si_negy
++      LOGICAL :: phi_si_gate
++
+       DATA  EP/ 1.E-10/                                                 
+ 
+       REAL W(ims:ime,jms:jme),OV(ims:ime,jms:jme),UN(ims:ime,jms:jme)                     
+@@ -63,10 +69,33 @@
+       N1STAR = its
+       N1END  = ite
+ 
++!     The kernel reads XF(its-2:ite+2,jts-2:jte+2,IIM) for every column of the box (also where icmask is
++!     false), so it is used only when that whole span lies inside the memory dimensions.
++      phi_si_gate = ite .GE. its .AND. jte .GE. jts .AND. its-2 .GE. ims .AND. ite+2 .LE. ime &
++                    .AND. jts-2 .GE. jms .AND. jte+2 .LE. jme
++
+       DO 2000 IIM=1,NF                                                  
+ !                                                                       
++        phi_si_ok = 0
++        IF ( phi_si_gate ) THEN
++          phi_si_posx = AMAX1(0.,SIGN(1.,XIG(IIM)))
++          phi_si_negx = AMIN1(0.,SIGN(1.,XIG(IIM)))
++          phi_si_posy = AMAX1(0.,SIGN(1.,XJG(IIM)))
++          phi_si_negy = AMIN1(0.,SIGN(1.,XJG(IIM)))
++          phi_si_ptrs(1) = LOC(XF(its,jts,IIM))
++          phi_si_ptrs(2) = LOC(W(its,jts))
++          phi_si_shape = (/ ite-its+1, jte-jts+1, ime-ims+1, ime-ims+1 /)
++          phi_si_params = (/ XIG(IIM), XJG(IIM), one12, one24, EP, phi_si_posx, phi_si_negx, phi_si_posy, phi_si_negy /)
++          phi_si_ok = phi_sint_pass(phi_si_ptrs, phi_si_shape, phi_si_params)
++        ENDIF
++        IF ( phi_si_ok /= 0 ) THEN
++          DO JJ=N2STAR,N2END
++            DO II=N1STAR,N1END
++              IF ( icmask(II,JJ) ) XF(II,JJ,IIM)=W(II,JJ)
++            ENDDO
++          ENDDO
++        ELSE
+ !  HERE STARTS RESIDUAL ADVECTION                                       
+-!                                                                       
+         DO 9000 JJ=N2STAR,N2END                                         
+           DO 50 J=-IOR,IOR                                              
+ 
+@@ -191,6 +220,7 @@
+           DO 925 II=N1STAR,N1END                                        
+             IF ( icmask(II,JJ) ) XF(II,JJ,IIM)=W(II,JJ)-(F(II,JJ,1)-F(II,JJ,0))                
+   925     CONTINUE
++        ENDIF
+                                                                         
+ !                                                                       
+  2000 CONTINUE                                                          
+@@ -225,6 +255,11 @@
+       INTEGER I,J,II,JJ,IIM
+       INTEGER N2STAR, N2END, N1STAR, N1END
+ !                                                                       
++      INTEGER(KIND=8) :: phi_sb_ptrs(2)
++      INTEGER :: phi_sb_shape(4), phi_sb_ok
++      INTEGER, EXTERNAL :: phi_sint_pass
++      REAL :: phi_sb_params(9), phi_sb_posx, phi_sb_negx, phi_sb_posy, phi_sb_negy
++
+       DATA  EP/ 1.E-10/                                                 
+ !                                                                       
+ !      PARAMETER(NONOS=1)                                                
+@@ -269,8 +304,20 @@
+ 
+       DO 2000 IIM=1,NF                                                  
+ !                                                                       
++        phi_sb_ok = 0
++        IF ( N1END .GE. N1STAR .AND. N2END .GE. N2STAR ) THEN
++          phi_sb_posx = AMAX1(0.,SIGN(1.,XIG(IIM)))
++          phi_sb_negx = AMIN1(0.,SIGN(1.,XIG(IIM)))
++          phi_sb_posy = AMAX1(0.,SIGN(1.,XJG(IIM)))
++          phi_sb_negy = AMIN1(0.,SIGN(1.,XJG(IIM)))
++          phi_sb_ptrs(1) = LOC(XF1(N1STAR,N2STAR,IIM))
++          phi_sb_ptrs(2) = LOC(XF(N1STAR,N2STAR,IIM))
++          phi_sb_shape = (/ N1END-N1STAR+1, N2END-N2STAR+1, ime-ims+1, ime-ims+1 /)
++          phi_sb_params = (/ XIG(IIM), XJG(IIM), one12, one24, EP, phi_sb_posx, phi_sb_negx, phi_sb_posy, phi_sb_negy /)
++          phi_sb_ok = phi_sint_pass(phi_sb_ptrs, phi_sb_shape, phi_sb_params)
++        ENDIF
++        IF ( phi_sb_ok == 0 ) THEN
+ !  HERE STARTS RESIDUAL ADVECTION                                       
+-!                                                                       
+         DO 9000 JJ=N2STAR,N2END                                         
+ !cdir unroll=5
+           DO 50 J=-IOR,IOR                                              
+@@ -340,6 +387,7 @@
+             XF(II,JJ,IIM)=W-(F(1)-F(0))               
+   911     CONTINUE                                                      
+  9000   CONTINUE                                                        
++        ENDIF
+                                                                         
+ !                                                                       
+  2000 CONTINUE                                                          

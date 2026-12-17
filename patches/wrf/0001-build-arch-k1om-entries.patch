@@ -1,0 +1,112 @@
+From: Sirocco
+Subject: [PATCH 0001] build-arch-k1om-entries
+
+SPDX-License-Identifier: Apache-2.0
+
+Build: add the k1om (Xeon Phi KNC, GNU k1om-mpss-linux cross compilers) serial entry and a host
+reference entry to arch/configure.defaults.
+
+---
+--- a/arch/configure.defaults
++++ b/arch/configure.defaults
+@@ -765,6 +765,100 @@
+ AR              =      ar
+ ARFLAGS         =      ru
+ M4              =      m4 -B 14000
++RANLIB          =      ranlib
++RLFLAGS		=	
++CC_TOOLS        =      $(SCC) 
++
++
++###########################################################
++#ARCH    Linux k1om, GNU KNC scalar baseline #serial
++#
++DESCRIPTION     =       GNU ($SFC/$SCC)
++DMPARALLEL      =       # 1
++OMPCPP          =       # -D_OPENMP
++OMP             =       # -fopenmp
++OMPCC           =       # -fopenmp
++SFC             =       k1om-mpss-linux-gfortran -mknc
++SCC             =       k1om-mpss-linux-gcc -mknc
++CCOMP           =       k1om-mpss-linux-gcc -mknc
++DM_FC           =       mpif90 -f90=$(SFC)
++DM_CC           =       mpicc -cc=$(SCC)
++FC              =       CONFIGURE_FC
++CC              =       CONFIGURE_CC
++LD              =       $(FC)
++RWORDSIZE       =       CONFIGURE_RWORDSIZE
++PROMOTION       =       #-fdefault-real-8
++ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM
++# to validate WRF correctness on aarch64 against x86_64; compile with x86 this alternate ARCH_LOCAL option; able to achieve identical output model on ubuntu 18.04 with gcc 10.2 (on graviton and intel processors)
++# ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM -DAARCH64_X86_CORRECTNESS_FIX
++CFLAGS_LOCAL    =       -w -O1 -fno-tree-vectorize -c  # -DRSL0_ONLY
++LDFLAGS_LOCAL   =       -static-libgfortran -static-libgcc
++CPLUSPLUSLIB    =       
++ESMF_LDFLAG     =       $(CPLUSPLUSLIB)
++FCOPTIM         =       -O1 -fno-tree-vectorize
++FCREDUCEDOPT	=       $(FCOPTIM)
++FCNOOPT		=       -O0
++FCDEBUG         =       # -g $(FCNOOPT) # -ggdb -fbacktrace -fcheck=bounds,do,mem,pointer -ffpe-trap=invalid,zero,overflow
++FORMAT_FIXED    =       -ffixed-form
++FORMAT_FREE     =       -ffree-form -ffree-line-length-none
++FCSUFFIX        =       
++FCCOMPAT        =       
++BYTESWAPIO      =       -fconvert=big-endian -frecord-marker=4
++FCBASEOPTS_NO_G =       -w $(FORMAT_FREE) $(BYTESWAPIO) $(FCCOMPAT)
++FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG)
++MODULE_SRCH_FLAG =     
++TRADFLAG        =      CONFIGURE_TRADFLAG
++CPP             =      /lib/cpp CONFIGURE_CPPFLAGS
++AR              =      k1om-mpss-linux-ar
++ARFLAGS         =      ru
++M4              =      m4 -G
++RANLIB          =      k1om-mpss-linux-ranlib
++RLFLAGS		=	
++CC_TOOLS        =      gcc 
++
++
++###########################################################
++#ARCH    Linux knc_host_reference, Windows Cygwin host reference #serial
++#
++DESCRIPTION     =       GNU ($SFC/$SCC)
++DMPARALLEL      =       # 1
++OMPCPP          =       # -D_OPENMP
++OMP             =       # -fopenmp
++OMPCC           =       # -fopenmp
++SFC             =       gfortran
++SCC             =       gcc
++CCOMP           =       gcc
++DM_FC           =       mpif90 -f90=$(SFC)
++DM_CC           =       mpicc -cc=$(SCC)
++FC              =       CONFIGURE_FC
++CC              =       CONFIGURE_CC
++LD              =       $(FC)
++RWORDSIZE       =       CONFIGURE_RWORDSIZE
++PROMOTION       =       #-fdefault-real-8
++ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM
++# to validate WRF correctness on aarch64 against x86_64; compile with x86 this alternate ARCH_LOCAL option; able to achieve identical output model on ubuntu 18.04 with gcc 10.2 (on graviton and intel processors)
++# ARCH_LOCAL      =       -DNONSTANDARD_SYSTEM_SUBR  CONFIGURE_D_CTSM -DAARCH64_X86_CORRECTNESS_FIX
++CFLAGS_LOCAL    =       -w -O1 -fno-tree-vectorize -c  # -DRSL0_ONLY
++LDFLAGS_LOCAL   =       
++CPLUSPLUSLIB    =       
++ESMF_LDFLAG     =       $(CPLUSPLUSLIB)
++FCOPTIM         =       -O1 -fno-tree-vectorize
++FCREDUCEDOPT	=       $(FCOPTIM)
++FCNOOPT		=       -O0
++FCDEBUG         =       # -g $(FCNOOPT) # -ggdb -fbacktrace -fcheck=bounds,do,mem,pointer -ffpe-trap=invalid,zero,overflow
++FORMAT_FIXED    =       -ffixed-form
++FORMAT_FREE     =       -ffree-form -ffree-line-length-none
++FCSUFFIX        =       
++FCCOMPAT        =       
++BYTESWAPIO      =       -fconvert=big-endian -frecord-marker=4
++FCBASEOPTS_NO_G =       -w $(FORMAT_FREE) $(BYTESWAPIO) $(FCCOMPAT)
++FCBASEOPTS      =       $(FCBASEOPTS_NO_G) $(FCDEBUG)
++MODULE_SRCH_FLAG =     
++TRADFLAG        =      CONFIGURE_TRADFLAG
++CPP             =      /lib/cpp CONFIGURE_CPPFLAGS
++AR              =      ar
++ARFLAGS         =      ru
++M4              =      m4 -G
+ RANLIB          =      ranlib
+ RLFLAGS		=	
+ CC_TOOLS        =      $(SCC) 

@@ -1,0 +1,4 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Neutral build identity for configure's "Configured by" line (HDF5 build).
+echo builder

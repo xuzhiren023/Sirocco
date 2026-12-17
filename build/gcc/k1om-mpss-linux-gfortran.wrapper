@@ -1,0 +1,7 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Template of toolchain/gcc-lra/bin/k1om-mpss-linux-gfortran: runs the cross gfortran driver with
+# -B pointing at toolchain/gcc-lra/, which holds the f951 built with patches/0002 (LRA
+# secondary-move address reloads) and libgomp.spec. Install as
+# <root>/toolchain/gcc-lra/bin/k1om-mpss-linux-gfortran and replace the two placeholders.
+exec @CROSS_BIN@/k1om-mpss-linux-gfortran -B@SIROCCO_ROOT@/toolchain/gcc-lra/ "$@"
